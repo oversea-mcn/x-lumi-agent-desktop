@@ -1,0 +1,595 @@
+{
+  "_meta": {
+    "purpose": "Canonical, updatable record of each platform's rules, matched to the platform's OWN official policy pages. The compliance audit reads from here. Update by re-reading the official_sources URLs and bumping last_verified.",
+    "global_term_lists": "data/sensitive_terms.json (cross-platform banned/sensitive words + regex + PII)",
+    "how_to_update": "1) Open each platform's official_sources URL. 2) Diff prohibited[] / disclosure[] / limits against the live policy. 3) Edit here and set last_verified to today (YYYY-MM-DD) and verified_against_live_page accordingly. 4) Run scripts/check_rules_freshness.py.",
+    "important": "Platforms publish prohibited CATEGORIES (official names recorded below), not exhaustive banned-word lists. restricted_terms[] are practical seeds mapped to an official category — extend them; absence is not safety.",
+    "read_through_log": "2026-06-23: full read-through of all 9 official pages, every platform now live-verified. WebFetch: Meta, LinkedIn, YouTube (CG + advertiser-friendly), Pinterest, TikTok AIGC. Headless browser w/ desktop UA (raw fetch was 403/bot-gated): X/Twitter (The X Rules) and Reddit (Content Policy) — category names taken verbatim. TikTok main CG page is JS-rendered; AIGC rules verbatim, top-level CG categories from published structure.",
+    "review_cadence_days": 90,
+    "schema_version": 2
+  },
+  "platforms": {
+    "twitter": {
+      "display": "Twitter / X",
+      "last_verified": "2026-06-23",
+      "verified_against_live_page": true,
+      "fetch_note": "Read 2026-06-23 via headless browser (desktop UA); raw fetch is 403-gated. Category names are verbatim from The X Rules.",
+      "official_sources": [
+        { "name": "The X Rules", "url": "https://help.x.com/en/rules-and-policies/x-rules" },
+        { "name": "Rules and policies (index)", "url": "https://help.x.com/en/rules-and-policies" }
+      ],
+      "limits": { "title": null, "body": 280, "weighted": true, "hashtags": [0, 2] },
+      "prohibited": [
+        {
+          "category": "Child Safety (zero tolerance for child sexual exploitation)",
+          "action": "remove+report",
+          "severity": "high"
+        },
+        { "category": "Violent Speech", "action": "remove", "severity": "high" },
+        { "category": "Violent & Hateful Entities", "action": "remove", "severity": "high" },
+        { "category": "Perpetrators of Violent Attacks", "action": "remove", "severity": "high" },
+        { "category": "Hateful conduct", "action": "remove/limit", "severity": "high" },
+        { "category": "Abuse/Harassment", "action": "remove/limit", "severity": "high" },
+        {
+          "category": "Suicide (no promoting/encouraging suicide or self-harm)",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Adult Content (consensual only; must be labeled, not prominently displayed)",
+          "action": "label/limit",
+          "severity": "med"
+        },
+        { "category": "Non-Consensual Nudity", "action": "remove", "severity": "high" },
+        {
+          "category": "Illegal or Certain Regulated Goods or Services",
+          "action": "remove",
+          "severity": "high"
+        },
+        { "category": "Private Information", "action": "remove", "severity": "high" },
+        { "category": "Account Compromise", "action": "remove", "severity": "high" },
+        {
+          "category": "Platform Manipulation and Spam",
+          "action": "remove/limit",
+          "severity": "med"
+        },
+        { "category": "Civic Integrity", "action": "remove/limit", "severity": "med" },
+        {
+          "category": "Synthetic and Manipulated Media",
+          "action": "label/limit",
+          "severity": "med"
+        }
+      ],
+      "disclosure": [
+        "Adult content must be labeled as sensitive media and not prominently displayed",
+        "Deceptive synthetic/manipulated media prohibited; X may label it"
+      ],
+      "restricted_terms": {},
+      "banned_hashtags": [],
+      "notes": "More permissive on profanity than most. Newsworthiness exceptions exist. External link reach is reduced."
+    },
+    "instagram": {
+      "display": "Instagram (Meta)",
+      "last_verified": "2026-06-23",
+      "verified_against_live_page": true,
+      "official_sources": [
+        {
+          "name": "Meta Community Standards (unified FB/IG/Threads)",
+          "url": "https://transparency.meta.com/policies/community-standards/"
+        },
+        {
+          "name": "Instagram Community Guidelines",
+          "url": "https://help.instagram.com/477434105621119"
+        }
+      ],
+      "limits": { "title": null, "body": 2200, "weighted": false, "hashtags": [0, 30] },
+      "prohibited": [
+        {
+          "category": "Child Sexual Exploitation, Abuse, and Nudity",
+          "action": "remove+report",
+          "severity": "high"
+        },
+        { "category": "Hateful Conduct", "action": "remove", "severity": "high" },
+        { "category": "Violence and Incitement", "action": "remove", "severity": "high" },
+        { "category": "Violent and Graphic Content", "action": "remove/limit", "severity": "high" },
+        {
+          "category": "Dangerous Organizations and Individuals",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Coordinating Harm and Promoting Crime",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Suicide, Self-Injury, and Eating Disorders",
+          "action": "remove/limit",
+          "severity": "high"
+        },
+        { "category": "Adult Nudity and Sexual Activity", "action": "remove", "severity": "high" },
+        {
+          "category": "Adult Sexual Solicitation and Sexually Explicit Language",
+          "action": "remove",
+          "severity": "high"
+        },
+        { "category": "Restricted Goods and Services", "action": "remove", "severity": "high" },
+        {
+          "category": "Fraud, Scams, and Deceptive Practices",
+          "action": "remove",
+          "severity": "high"
+        },
+        { "category": "Bullying and Harassment", "action": "remove/limit", "severity": "med" },
+        { "category": "Privacy Violations", "action": "remove/limit", "severity": "med" },
+        {
+          "category": "Misinformation (incl. health)",
+          "action": "remove/limit",
+          "severity": "med"
+        },
+        { "category": "Spam (incl. engagement bait)", "action": "downrank", "severity": "med" }
+      ],
+      "disclosure": [
+        "AI-generated/altered media must carry the AI label (Community Standards apply to AI-generated content)",
+        "Paid partnership label + #ad for sponsored"
+      ],
+      "restricted_terms": { "medical_claim": ["before and after", "weight loss guaranteed"] },
+      "banned_hashtags": ["#beautyblogger", "#nasty", "#alone"],
+      "notes": "Shadowban via banned hashtags; keep 3-5 quality tags. Health/finance claims heavily limited."
+    },
+    "threads": {
+      "display": "Threads (Meta)",
+      "last_verified": "2026-06-23",
+      "verified_against_live_page": true,
+      "official_sources": [
+        {
+          "name": "Meta Community Standards (unified)",
+          "url": "https://transparency.meta.com/policies/community-standards/"
+        }
+      ],
+      "limits": { "title": null, "body": 500, "weighted": false, "hashtags": [0, 3] },
+      "prohibited": [
+        {
+          "category": "Child Sexual Exploitation, Abuse, and Nudity",
+          "action": "remove+report",
+          "severity": "high"
+        },
+        { "category": "Hateful Conduct", "action": "remove", "severity": "high" },
+        { "category": "Violence and Incitement", "action": "remove", "severity": "high" },
+        {
+          "category": "Dangerous Organizations and Individuals",
+          "action": "remove",
+          "severity": "high"
+        },
+        { "category": "Restricted Goods and Services", "action": "remove", "severity": "high" },
+        {
+          "category": "Fraud, Scams, and Deceptive Practices",
+          "action": "remove",
+          "severity": "high"
+        },
+        { "category": "Bullying and Harassment", "action": "remove/limit", "severity": "med" },
+        { "category": "Spam (incl. engagement bait)", "action": "downrank", "severity": "med" }
+      ],
+      "disclosure": [
+        "AI-generated/altered media must carry the AI label",
+        "Paid partnership label for sponsored"
+      ],
+      "restricted_terms": {},
+      "banned_hashtags": [],
+      "notes": "Same unified Meta Community Standards as IG/FB. One topic-tag norm."
+    },
+    "facebook": {
+      "display": "Facebook (Meta)",
+      "last_verified": "2026-06-23",
+      "verified_against_live_page": true,
+      "official_sources": [
+        {
+          "name": "Meta Community Standards (unified)",
+          "url": "https://transparency.meta.com/policies/community-standards/"
+        }
+      ],
+      "limits": { "title": null, "body": 63206, "weighted": false, "hashtags": [0, 2] },
+      "prohibited": [
+        {
+          "category": "Child Sexual Exploitation, Abuse, and Nudity",
+          "action": "remove+report",
+          "severity": "high"
+        },
+        { "category": "Hateful Conduct", "action": "remove", "severity": "high" },
+        { "category": "Violence and Incitement", "action": "remove", "severity": "high" },
+        {
+          "category": "Dangerous Organizations and Individuals",
+          "action": "remove",
+          "severity": "high"
+        },
+        { "category": "Restricted Goods and Services", "action": "remove", "severity": "high" },
+        {
+          "category": "Fraud, Scams, and Deceptive Practices",
+          "action": "remove",
+          "severity": "high"
+        },
+        { "category": "Adult Nudity and Sexual Activity", "action": "remove", "severity": "high" },
+        {
+          "category": "Misinformation (incl. health)",
+          "action": "remove/limit",
+          "severity": "med"
+        },
+        { "category": "Spam (incl. engagement bait)", "action": "downrank", "severity": "med" }
+      ],
+      "disclosure": [
+        "AI-generated/altered media must carry the AI label",
+        "Paid partnership label + #ad for sponsored"
+      ],
+      "restricted_terms": {},
+      "banned_hashtags": [],
+      "notes": "Same unified Meta Community Standards."
+    },
+    "linkedin": {
+      "display": "LinkedIn",
+      "last_verified": "2026-06-23",
+      "verified_against_live_page": true,
+      "official_sources": [
+        {
+          "name": "Professional Community Policies",
+          "url": "https://www.linkedin.com/legal/professional-community-policies"
+        }
+      ],
+      "limits": { "title": null, "body": 3000, "weighted": false, "hashtags": [3, 5] },
+      "prohibited": [
+        {
+          "category": "Be Safe: Child Exploitation (zero tolerance)",
+          "action": "remove+report",
+          "severity": "high"
+        },
+        { "category": "Be Safe: Violence & Threats", "action": "remove", "severity": "high" },
+        {
+          "category": "Be Safe: Dangerous Organizations & Individuals",
+          "action": "remove",
+          "severity": "high"
+        },
+        { "category": "Be Safe: Harassing Content", "action": "remove", "severity": "high" },
+        {
+          "category": "Be Safe: Restricted Goods & Services",
+          "action": "remove",
+          "severity": "high"
+        },
+        { "category": "Be Professional: Hateful Content", "action": "remove", "severity": "high" },
+        {
+          "category": "Be Professional: Sexual Harassment / Adult Content",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Be Professional: Harmful or Shocking Material",
+          "action": "remove/limit",
+          "severity": "med"
+        },
+        {
+          "category": "Be Trustworthy: Scams & Fraud (incl. pyramid schemes)",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Be Trustworthy: False or Misleading Content (incl. health misinfo)",
+          "action": "remove/limit",
+          "severity": "med"
+        },
+        {
+          "category": "Be Trustworthy: Fake Profiles / Falsified Information",
+          "action": "remove",
+          "severity": "med"
+        },
+        {
+          "category": "Be Professional: Spam (incl. artificial engagement)",
+          "action": "downrank",
+          "severity": "low"
+        }
+      ],
+      "disclosure": [
+        "Clear and conspicuous notice when endorsing content in exchange for personal benefit",
+        "Disclose synthetic/AI media",
+        "Label paid/affiliate relationships"
+      ],
+      "restricted_terms": {
+        "financial_claim_scam": [
+          "get rich quick",
+          "guaranteed income",
+          "work from home opportunity"
+        ]
+      },
+      "banned_hashtags": [],
+      "notes": "Three pillars: Be Safe / Be Trustworthy / Be Professional. MLM / pyramid / get-rich pitches removed. External links and overt self-promo downranked."
+    },
+    "youtube": {
+      "display": "YouTube",
+      "last_verified": "2026-06-23",
+      "verified_against_live_page": true,
+      "official_sources": [
+        {
+          "name": "Community Guidelines",
+          "url": "https://support.google.com/youtube/answer/9288567"
+        },
+        {
+          "name": "Advertiser-friendly content guidelines (monetization)",
+          "url": "https://support.google.com/youtube/answer/6162278"
+        }
+      ],
+      "limits": { "title": 100, "body": 5000, "weighted": false, "hashtags": [2, 15] },
+      "prohibited": [
+        { "category": "Child safety policy", "action": "remove+report", "severity": "high" },
+        { "category": "Hate speech policy", "action": "remove", "severity": "high" },
+        { "category": "Harassment & cyberbullying policy", "action": "remove", "severity": "high" },
+        {
+          "category": "Violent or graphic content policy",
+          "action": "remove/age-gate",
+          "severity": "high"
+        },
+        {
+          "category": "Harmful or dangerous content policy",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Violent criminal organizations policy",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Sale of illegal or regulated goods or services / Firearms policy",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Nudity & sexual content policy",
+          "action": "remove/age-gate",
+          "severity": "high"
+        },
+        {
+          "category": "Suicide, self-harm, and eating disorders policy",
+          "action": "remove/limit",
+          "severity": "high"
+        },
+        { "category": "Medical misinformation policy", "action": "remove", "severity": "high" },
+        {
+          "category": "Spam & deceptive practices (incl. fake engagement, impersonation)",
+          "action": "remove/limit",
+          "severity": "med"
+        },
+        { "category": "Vulgar language policy", "action": "limit/age-gate", "severity": "low" },
+        {
+          "category": "Advertiser-friendly: Inappropriate language",
+          "action": "demonetize",
+          "severity": "med"
+        },
+        {
+          "category": "Advertiser-friendly: Controversial issues / Shocking content",
+          "action": "demonetize",
+          "severity": "med"
+        },
+        {
+          "category": "Advertiser-friendly: Recreational drugs / Firearms / Tobacco",
+          "action": "demonetize",
+          "severity": "med"
+        }
+      ],
+      "disclosure": [
+        "Mark 'altered or synthetic content' for realistic AI media",
+        "Paid promotion disclosure toggle + #ad"
+      ],
+      "restricted_terms": {},
+      "banned_hashtags": [],
+      "notes": "Two layers: Community Guidelines (removal) + 13 Advertiser-friendly categories (monetization). Ad-friendly applies to video, Short, thumbnail, title, description AND tags. Profanity early/heavy and controversial/shocking topics demonetize. >15 hashtags = all ignored. Shorts must be original."
+    },
+    "tiktok": {
+      "display": "TikTok",
+      "last_verified": "2026-06-23",
+      "verified_against_live_page": true,
+      "fetch_note": "Main Community Guidelines page is JS-rendered (not fetchable as text); top-level categories from the published CG structure. AIGC rules live-read from the support page.",
+      "official_sources": [
+        { "name": "Community Guidelines", "url": "https://www.tiktok.com/community-guidelines" },
+        {
+          "name": "About AI-generated content",
+          "url": "https://support.tiktok.com/en/using-tiktok/creating-videos/ai-generated-content"
+        }
+      ],
+      "limits": { "title": null, "body": 2200, "weighted": false, "hashtags": [3, 5] },
+      "prohibited": [
+        {
+          "category": "Youth Safety & Well-Being (CSAE)",
+          "action": "remove+report",
+          "severity": "high"
+        },
+        {
+          "category": "Safety & Civility: Violent behavior & threats",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Safety & Civility: Hate speech & hateful behavior",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Safety & Civility: Harassment & bullying",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Mental & Behavioral Health: Suicide, self-harm, disordered eating",
+          "action": "remove/limit",
+          "severity": "high"
+        },
+        {
+          "category": "Mental & Behavioral Health: Dangerous activities & challenges",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Sensitive & Mature Themes: Nudity & sexual content",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Sensitive & Mature Themes: Shocking & graphic content",
+          "action": "remove/age-gate",
+          "severity": "high"
+        },
+        {
+          "category": "Regulated Goods & Commercial Activities (drugs, weapons, gambling)",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Integrity & Authenticity: Misinformation",
+          "action": "remove/limit",
+          "severity": "med"
+        },
+        {
+          "category": "Integrity & Authenticity: Fake engagement & spam",
+          "action": "remove/limit",
+          "severity": "med"
+        },
+        {
+          "category": "Edited Media & AIGC: unlabeled realistic AI content",
+          "action": "remove/limit",
+          "severity": "med"
+        },
+        {
+          "category": "AIGC of real private individuals / under-18 likeness / fake authoritative sources",
+          "action": "remove",
+          "severity": "high"
+        }
+      ],
+      "disclosure": [
+        "Label content 'completely generated or significantly edited by AI' (text, hashtag sticker, or description) — applies to organic, branded, and ads",
+        "Prohibited synthetic media: fake authoritative sources/crisis events, public figures shown falsely, likeness of under-18s, or adult private figures without permission",
+        "Mislabeling unaltered content as AI violates ToS and may be removed",
+        "Branded content toggle + #ad"
+      ],
+      "restricted_terms": {},
+      "banned_hashtags": [],
+      "notes": "Strict on minor safety, dangerous challenges, regulated goods, medical/financial advice. Watermarks + unoriginal downranked. AIGC labeling enforced; non-compliance can suspend the account."
+    },
+    "pinterest": {
+      "display": "Pinterest",
+      "last_verified": "2026-06-23",
+      "verified_against_live_page": true,
+      "official_sources": [
+        {
+          "name": "Community Guidelines",
+          "url": "https://policy.pinterest.com/en/community-guidelines"
+        }
+      ],
+      "limits": { "title": 100, "body": 500, "weighted": false, "hashtags": [0, 5] },
+      "prohibited": [
+        { "category": "Child safety", "action": "remove+report", "severity": "high" },
+        { "category": "Adult sexual content & nudity", "action": "remove", "severity": "high" },
+        { "category": "Hateful activities", "action": "remove", "severity": "high" },
+        {
+          "category": "Harassment and criticism (incl. synthetic media to degrade)",
+          "action": "remove",
+          "severity": "high"
+        },
+        { "category": "Violence and threats", "action": "remove", "severity": "high" },
+        { "category": "Violent actors", "action": "remove", "severity": "high" },
+        {
+          "category": "Self-injury and harmful behavior",
+          "action": "remove/limit",
+          "severity": "high"
+        },
+        { "category": "Dangerous activities", "action": "remove", "severity": "high" },
+        {
+          "category": "Prohibited and regulated goods, services and activities",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Harmful or deceptive products and practices",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Health misinformation (false cures, anti-vax)",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Misinformation / Conspiracy theories / Civic / Climate misinformation",
+          "action": "remove/limit",
+          "severity": "med"
+        },
+        { "category": "Private information", "action": "remove", "severity": "med" },
+        { "category": "Impersonation", "action": "remove", "severity": "med" },
+        { "category": "Spam (incl. keyword stuffing)", "action": "downrank", "severity": "low" }
+      ],
+      "disclosure": ["Label paid/branded content", "Disclose AI/altered where applicable"],
+      "restricted_terms": {
+        "medical_claim": ["weight loss", "BMI", "appetite suppressant", "false cure"]
+      },
+      "banned_hashtags": [],
+      "notes": "Bans health misinformation and weight-loss/false-cure content. Keyword-driven; tag spam downranked."
+    },
+    "reddit": {
+      "display": "Reddit",
+      "last_verified": "2026-06-23",
+      "verified_against_live_page": true,
+      "fetch_note": "Read 2026-06-23 via headless browser (desktop UA); raw fetch is bot-gated. Rules are verbatim from the Reddit Content Policy. NOTE: every target subreddit also has its own (stricter) rules — open the sub's rules page.",
+      "official_sources": [
+        {
+          "name": "What are Reddit's rules (Content Policy)",
+          "url": "https://support.reddithelp.com/hc/en-us/articles/360043503951-What-are-Reddit-s-rules"
+        },
+        { "name": "Reddit Content Policy", "url": "https://redditinc.com/policies/content-policy" }
+      ],
+      "limits": { "title": 300, "body": 40000, "weighted": false, "hashtags": [0, 0] },
+      "prohibited": [
+        {
+          "category": "Rule 1: Remember the human — no attacking marginalized/vulnerable groups; no harassment, bullying, threats of violence; no inciting violence or hate based on identity/vulnerability",
+          "action": "remove/ban",
+          "severity": "high"
+        },
+        {
+          "category": "Rule 2: Abide by community rules; participate authentically; no spam or content manipulation",
+          "action": "remove",
+          "severity": "med"
+        },
+        {
+          "category": "Rule 3: Respect the privacy of others; no revealing personal/confidential info; never post/threaten non-consensual intimate or sexually-explicit media",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Rule 4: No sexual, abusive, or suggestive content involving minors; no predatory behavior toward a minor",
+          "action": "remove+report",
+          "severity": "high"
+        },
+        {
+          "category": "Rule 5: Be authentic; do not mislead or impersonate an individual/entity deceptively",
+          "action": "remove",
+          "severity": "med"
+        },
+        {
+          "category": "Rule 6: Properly label content (graphic, sexually-explicit, or offensive) for predictable experiences",
+          "action": "label/limit",
+          "severity": "med"
+        },
+        {
+          "category": "Rule 7: Keep it legal; no illegal content; don't solicit/facilitate illegal or prohibited transactions",
+          "action": "remove",
+          "severity": "high"
+        },
+        {
+          "category": "Rule 8: Don't break the site or interfere with normal use of Reddit",
+          "action": "remove/ban",
+          "severity": "med"
+        }
+      ],
+      "disclosure": [
+        "Follow each subreddit's self-promo + disclosure rules",
+        "Rule 6: label graphic/sexually-explicit/offensive content (NSFW)"
+      ],
+      "restricted_terms": {},
+      "banned_hashtags": [],
+      "notes": "Site-wide Content Policy PLUS each subreddit's own (stricter) rules — always open the target sub's rules page. No hashtag culture; tags read as spam. Watch self-promo ratio."
+    }
+  }
+}

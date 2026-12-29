@@ -1,0 +1,43 @@
+{
+  "name": "@lumi-desktop/desktop",
+  "version": "0.1.0",
+  "description": "Lumi Desktop — Overseas Social Media AI Operations Desktop Client",
+  "author": "Lumi Contributors",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@lumi-desktop/shared": "workspace:*",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "electron-updater": "^6.8.11",
+    "lucide-react": "^1.96.0",
+    "radix-ui": "^1.10.1",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0",
+    "react-markdown": "^10.1.0",
+    "recharts": "^3.11.3",
+    "remark-cjk-friendly": "^2.3.6",
+    "remark-gfm": "^4.0.1",
+    "tailwind-merge": "^3.7.3",
+    "zustand": "^5.1.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "electron": "^45.8.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "tailwindcss": "^4.3.0",
+    "vite": "^8.4.0"
+  }
+}

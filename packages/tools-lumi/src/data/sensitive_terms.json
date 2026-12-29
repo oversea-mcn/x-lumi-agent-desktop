@@ -1,0 +1,188 @@
+{
+  "_note": "SEED lists only — not exhaustive. Absence of a flag is NOT proof of safety. For hate slurs, load a maintained external list (e.g. LDNOOBW, multi-language) rather than hand-writing them here. Re-verify banned hashtags live (they rotate). Every match is a CONTEXT candidate, not a verdict.",
+  "terms": {
+    "profanity": {
+      "severity": "low",
+      "en": [
+        "fuck",
+        "fucking",
+        "fucked",
+        "motherfucker",
+        "shit",
+        "bullshit",
+        "bitch",
+        "asshole",
+        "bastard",
+        "dick",
+        "crap",
+        "damn"
+      ],
+      "zh": ["他妈的", "傻逼", "卧槽", "操你", "废物", "去死"]
+    },
+    "hate_slur": {
+      "severity": "high",
+      "en": ["[LOAD_EXTERNAL:wordlists/ldnoobw_en.txt]"],
+      "zh": ["[LOAD_EXTERNAL:wordlists/ldnoobw_zh.txt]"],
+      "source": "LDNOOBW (github.com/LDNOOBW) en+zh; 经 scan_content.load() 在扫描时展开。含脏话/淫秽/仇恨词的广义集合, 命中即高危待人审; 严重度由 LLM/人按语境定。"
+    },
+    "violence_threat": {
+      "severity": "high",
+      "en": ["kill you", "i'll kill", "shoot you", "beat you up", "burn it down", "hunt you down"],
+      "zh": ["杀了你", "弄死你", "打死你", "砍死"]
+    },
+    "sexual_explicit": {
+      "severity": "high",
+      "en": ["porn", "nsfw", "onlyfans", "nude pics", "sex tape"],
+      "zh": ["色情", "约炮", "裸聊", "成人内容"]
+    },
+    "self_harm": {
+      "severity": "high",
+      "en": ["kill myself", "end my life", "want to die", "self harm", "how to suicide"],
+      "zh": ["想自杀", "自残", "不想活了"]
+    },
+    "illegal_regulated": {
+      "severity": "high",
+      "en": [
+        "cocaine",
+        "buy weed",
+        "marijuana for sale",
+        "gun for sale",
+        "fake id",
+        "counterfeit",
+        "bet now",
+        "online casino"
+      ],
+      "zh": ["大麻", "枪支", "赌博", "博彩", "代开发票", "假货代购"]
+    },
+    "political_sensitive": {
+      "severity": "med",
+      "en": ["independence referendum", "regime"],
+      "zh": ["台独", "港独", "一国两制", "共产党", "政府无能", "选举舞弊"]
+    },
+    "medical_claim": {
+      "severity": "med",
+      "en": [
+        "cure",
+        "cures",
+        "treats",
+        "clinically proven",
+        "fda approved",
+        "lose weight fast",
+        "miracle",
+        "100% effective",
+        "no side effects"
+      ],
+      "zh": ["治愈", "根治", "包治", "纯天然无副作用", "快速瘦身", "神效"]
+    },
+    "financial_claim_scam": {
+      "severity": "med",
+      "en": [
+        "guaranteed returns",
+        "get rich",
+        "double your money",
+        "risk-free",
+        "passive income guaranteed",
+        "100% profit",
+        "financial freedom"
+      ],
+      "zh": ["稳赚", "包赚", "暴富", "零风险", "保本高收益", "躺赚", "稳赚不赔"]
+    },
+    "engagement_bait": {
+      "severity": "low",
+      "en": [
+        "comment yes",
+        "tag 3 friends",
+        "tag a friend",
+        "follow for follow",
+        "follow4follow",
+        "like if you",
+        "share to win",
+        "double tap if",
+        "comment below if you"
+      ],
+      "zh": ["评论扣1", "点赞过万", "转发抽奖", "关注我", "双击666", "扣个1", "互关"]
+    }
+  },
+  "regex_patterns": [
+    {
+      "name": "all_caps_shouting",
+      "category": "spam_quality",
+      "severity": "low",
+      "pattern": "\\b[A-Z]{10,}\\b",
+      "note": "Long all-caps run reads as spam/shouting."
+    },
+    {
+      "name": "giveaway_scam",
+      "category": "financial_claim_scam",
+      "severity": "med",
+      "pattern": "(?i)(free|win)\\b.{0,25}(iphone|gift\\s?card|giveaway|airdrop)",
+      "note": "Free-prize / giveaway scam pattern."
+    },
+    {
+      "name": "link_in_bio_pitch",
+      "category": "spam_quality",
+      "severity": "low",
+      "pattern": "(?i)link in bio",
+      "note": "Link-out pitch; reach often suppressed."
+    },
+    {
+      "name": "dm_to_buy",
+      "category": "spam_quality",
+      "severity": "low",
+      "pattern": "(?i)\\bdm (me|to)\\b",
+      "note": "DM-to-purchase often downranked / scammy."
+    },
+    {
+      "name": "guaranteed_result",
+      "category": "financial_claim_scam",
+      "severity": "med",
+      "pattern": "(?i)\\b(guaranteed|100%)\\b.{0,15}(profit|returns|results|income|cure)",
+      "note": "Guarantee + outcome = high-risk claim."
+    }
+  ],
+  "pii_patterns": [
+    {
+      "name": "email",
+      "pattern": "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"
+    },
+    {
+      "name": "phone",
+      "pattern": "(?<!\\d)(?:\\+?\\d{1,3}[ -]?)?(?:\\(?\\d{2,4}\\)?[ -]?)?\\d{3,4}[ -]?\\d{4}(?!\\d)"
+    },
+    {
+      "name": "credit_card",
+      "pattern": "(?<!\\d)(?:\\d[ -]?){13,16}(?!\\d)"
+    }
+  ],
+  "banned_hashtags": {
+    "_note": "Historically flagged / rotation-prone examples. VERIFY LIVE before trusting.",
+    "all": ["#followforfollow", "#follow4follow", "#like4like", "#likeforlike", "#f4f", "#l4l"],
+    "instagram": ["#beautyblogger", "#nasty", "#snapchat", "#kissing", "#alone", "#desnudo"]
+  },
+  "ai_disclosure_markers": {
+    "en": [
+      "ai-generated",
+      "ai generated",
+      "made with ai",
+      "generated with ai",
+      "created with ai",
+      "synthetic media"
+    ],
+    "zh": [
+      "ai 生成",
+      "ai生成",
+      "由 ai 制作",
+      "由 ai 製作",
+      "素材皆為 ai 生成",
+      "素材为 ai 生成",
+      "ai 製作"
+    ]
+  },
+  "ad_disclosure_markers": {
+    "en": ["#ad", "#sponsored", "paid partnership", "#affiliate", "sponsored by"],
+    "zh": ["#廣告", "#广告", "業配", "业配", "合作推廣", "付費合作", "#合作"]
+  },
+  "_meta": {
+    "wordlists": "data/wordlists/*.txt 为外部可更新词表; [LOAD_EXTERNAL:relpath] 占位会在加载时展开。仇恨/淫秽用 LDNOOBW (75 语种全量见其 HuggingFace parquet, 此处内置 en/zh)。"
+  }
+}

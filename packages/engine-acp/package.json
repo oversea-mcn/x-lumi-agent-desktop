@@ -1,0 +1,17 @@
+{
+  "name": "@lumi-desktop/engine-acp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.16.0",
+    "@lumi-desktop/engine-core": "workspace:*",
+    "@lumi-desktop/shared": "workspace:*"
+  }
+}

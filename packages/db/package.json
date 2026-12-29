@@ -1,0 +1,16 @@
+{
+  "name": "@lumi-desktop/db",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@lumi-desktop/approvals": "workspace:*",
+    "@lumi-desktop/shared": "workspace:*"
+  }
+}

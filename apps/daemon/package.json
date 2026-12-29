@@ -1,0 +1,25 @@
+{
+  "name": "@lumi-desktop/daemon",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "tsx src/main.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.2.0",
+    "@lumi-desktop/approvals": "workspace:*",
+    "@lumi-desktop/db": "workspace:*",
+    "@lumi-desktop/engine-acp": "workspace:*",
+    "@lumi-desktop/engine-core": "workspace:*",
+    "@lumi-desktop/engine-pi": "workspace:*",
+    "@lumi-desktop/sandbox": "workspace:*",
+    "@lumi-desktop/shared": "workspace:*",
+    "@lumi-desktop/tools-lumi": "workspace:*",
+    "@lumi-desktop/tools-media": "workspace:*",
+    "hono": "^5.0.0",
+    "zod": "^4.6.0"
+  }
+}

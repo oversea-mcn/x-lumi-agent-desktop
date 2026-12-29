@@ -1,0 +1,112 @@
+import type {
+  ApprovalKind,
+  ByokProviderId,
+  CommentReplyPayload,
+  EngineKind,
+  ExecutionTarget,
+  KnowledgeCategory,
+  KnowledgeDocDto,
+  LumiRunEvent,
+  ModelConfig,
+  PublishPayload,
+  ScheduledTaskDto,
+  SessionRuntimeState,
+} from "@lumi-desktop/shared";
+
+export interface ConversationMessage {
+  role: "user" | "assistant";
+  content: string;
+  createdAt: number;
+}
+
+export interface SecretResolver {
+  getProviderApiKey(provider: ByokProviderId): string | undefined;
+}
+
+export interface ApprovalProposalHandler {
+  createPublishApproval(input: {
+    workspaceId: string;
+    sessionId: string;
+    runId: string;
+    summary: string;
+    payload: PublishPayload;
+  }): Promise<{ approvalId: string; kind: ApprovalKind; summary: string }>;
+  createCommentReplyApproval?(input: {
+    workspaceId: string;
+    sessionId: string;
+    runId: string;
+    summary: string;
+    payload: CommentReplyPayload;
+  }): Promise<{ approvalId: string; kind: ApprovalKind; summary: string }>;
+}
+
+export interface KnowledgeToolBridge {
+  search(query: string): Array<{ doc: KnowledgeDocDto; snippets: string[] }>;
+  save(input: { category: KnowledgeCategory; title: string; content: string }): KnowledgeDocDto;
+}
+
+export interface TaskToolBridge {
+  list(): ScheduledTaskDto[];
+  create(input: { name: string; prompt: string; intervalMinutes: number }): ScheduledTaskDto;
+}
+
+export interface EngineRunRequest {
+  runId: string;
+  workspaceId: string;
+  sessionId: string;
+  workspaceDir: string;
+  extraMountDirs: string[];
+  prompt: string;
+  history: ConversationMessage[];
+  model: ModelConfig;
+  executionTarget?: ExecutionTarget;
+  wslDistro?: string;
+  systemPrompt: string;
+  secrets: SecretResolver;
+  approvals: ApprovalProposalHandler;
+  knowledge?: KnowledgeToolBridge;
+  tasks?: TaskToolBridge;
+  abortSignal: AbortSignal;
+  onEvent: (event: LumiRunEvent) => void;
+}
+
+export interface EngineRunResult {
+  assistantText: string;
+  status: "completed" | "waiting_approval" | "failed" | "cancelled";
+  externalSessionId?: string;
+  errorMessage?: string;
+}
+
+export interface LumiAgentEngine {
+  readonly kind: EngineKind;
+  runTurn(request: EngineRunRequest): Promise<EngineRunResult>;
+  steer?(runId: string, text: string): Promise<boolean>;
+  followUp?(runId: string, text: string): Promise<boolean>;
+  cancel(runId: string): Promise<void>;
+  getSessionRuntimeState?(sessionId: string, workspaceDir: string): Promise<SessionRuntimeState>;
+  setSessionConfig?(
+    sessionId: string,
+    workspaceDir: string,
+    patch: { model?: string; effort?: string },
+  ): Promise<SessionRuntimeState>;
+}
+
+export interface WslEnvironmentInfo {
+  available: boolean;
+  distros: string[];
+  defaultDistro: string | null;
+}
+
+export interface DetectedCliEngine {
+  kind: Exclude<EngineKind, "pi">;
+  label: string;
+  binary: string;
+  resolvedPath: string | null;
+  available: boolean;
+  localAvailable: boolean;
+  wslAvailable: boolean;
+  wslDistro: string | null;
+  wslPath: string | null;
+  acpMode: "native" | "adapter";
+  adapterPackage?: string;
+}

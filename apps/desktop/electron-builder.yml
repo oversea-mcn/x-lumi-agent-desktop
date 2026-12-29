@@ -1,0 +1,83 @@
+appId: com.solomcn.lumi.desktop
+productName: Lumi Desktop
+copyright: Copyright © 2026 Lumi Contributors
+
+publish:
+  provider: github
+  releaseType: release
+  vPrefixedTagName: true
+  owner: oversea-mcn
+  repo: x-lumi-agent-desktop
+
+directories:
+  buildResources: resources
+  output: ../../release
+
+asar: true
+
+files:
+  - out/**/*
+  - resources/icon.*
+  - package.json
+  - "!node_modules/**/*"
+  - "!src/**/*"
+
+extraResources:
+  - from: resources/daemon
+    to: daemon
+    filter:
+      - "**/*"
+  - from: ../../resources/skills
+    to: skills
+    filter:
+      - "**/*"
+
+mac:
+  category: public.app-category.productivity
+  icon: resources/icon.png
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  artifactName: Lumi-Desktop-${version}-mac-${arch}.${ext}
+
+dmg:
+  title: Lumi Desktop ${version}
+  artifactName: Lumi-Desktop-${version}-mac-${arch}.${ext}
+
+win:
+  icon: resources/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Lumi Desktop
+  artifactName: Lumi-Desktop-${version}-win-${arch}-setup.${ext}
+
+portable:
+  artifactName: Lumi-Desktop-${version}-win-${arch}-portable.${ext}
+
+linux:
+  category: Utility
+  icon: resources/icon.png
+  target:
+    - target: AppImage
+      arch:
+        - x64
+  artifactName: Lumi-Desktop-${version}-linux-${arch}.${ext}

@@ -1,0 +1,254 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  /* Lumipath + Orca 语义 Token */
+  --color-surface: var(--card);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-surface-sunken: var(--background);
+  --color-tab-bar: var(--tab-bar);
+  --color-line: var(--border);
+  --color-line-subtle: var(--border-subtle);
+  --color-ink: var(--foreground);
+  --color-ink-muted: var(--muted-foreground);
+  --color-ink-faint: var(--ink-faint);
+  --color-harbor: var(--harbor);
+  --color-tide: var(--tide);
+  --color-beacon: var(--beacon);
+  --color-danger: var(--destructive);
+  --font-sans:
+    "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC",
+    "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono:
+    "JetBrains Mono", "Cascadia Code", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo,
+    Consolas, monospace;
+}
+
+/* Light theme (1:1 对齐 x-lumi-agent Lumipath Design System) */
+:root {
+  --radius: 0.75rem;
+  --background: #f7f7f7;
+  --foreground: #1d1e22;
+  --card: #ffffff;
+  --card-foreground: #1d1e22;
+  --surface-elevated: #ffffff;
+  --popover: #ffffff;
+  --popover-foreground: #1d1e22;
+  --tab-bar: #ffffff;
+  --primary: #16345f;
+  --primary-foreground: #ffffff;
+  --secondary: #f1f1ef;
+  --secondary-foreground: #1d1e22;
+  --muted: #f3f3f1;
+  --muted-foreground: #6c6e75;
+  --ink-faint: #9498a3;
+  --accent: #ebebe8;
+  --accent-foreground: #1d1e22;
+  --destructive: #c43b2b;
+  --destructive-foreground: #ffffff;
+  --border: #e6e6e3;
+  --border-subtle: rgba(29, 30, 34, 0.06);
+  --input: #e6e6e3;
+  --ring: #2f6fd6;
+  --sidebar: #f3f3f1;
+  --sidebar-foreground: #1d1e22;
+  --sidebar-accent: #e6e6e2;
+  --sidebar-accent-foreground: #1d1e22;
+  --sidebar-border: #e6e6e3;
+
+  --harbor: #16345f;
+  --tide: #0e8f8a;
+  --beacon: #a85a00;
+
+  --status-warn-bg: #fdf1dc;
+  --status-warn-fg: #8c520a;
+  --status-ok-bg: #e2f3e8;
+  --status-ok-fg: #1d6f42;
+  --status-err-bg: #fce6e3;
+  --status-err-fg: #b42b1d;
+  --status-lumi-bg: #eceafa;
+  --status-lumi-fg: #4b3fa6;
+
+  --chart-1: #232428;
+  --chart-pending: #d4d4d0;
+  --plat-tiktok: #2b2b23;
+  --plat-youtube: #d17089;
+  --plat-instagram: #efce7b;
+  --plat-facebook: #92a2a6;
+  --plat-threads: #7c6f9f;
+  --plat-meta: #92a2a6;
+  --plat-other: #b6b8be;
+}
+
+/* Dark theme (1:1 对齐 x-lumi-agent) */
+.dark {
+  --background: #141518;
+  --foreground: #eceef2;
+  --card: #1c1d21;
+  --card-foreground: #eceef2;
+  --surface-elevated: #22242a;
+  --popover: #1f2025;
+  --popover-foreground: #eceef2;
+  --tab-bar: #18191d;
+  --primary: #7fa8e6;
+  --primary-foreground: #0b1726;
+  --secondary: #26282e;
+  --secondary-foreground: #eceef2;
+  --muted: #24262c;
+  --muted-foreground: #9a9da6;
+  --ink-faint: #676b76;
+  --accent: #2c2e35;
+  --accent-foreground: #eceef2;
+  --destructive: #e05245;
+  --destructive-foreground: #ffffff;
+  --border: #2c2e35;
+  --border-subtle: rgba(255, 255, 255, 0.05);
+  --input: #2c2e35;
+  --ring: #8ab4ff;
+  --sidebar: #18191d;
+  --sidebar-foreground: #eceef2;
+  --sidebar-accent: #26282e;
+  --sidebar-accent-foreground: #eceef2;
+  --sidebar-border: #26282e;
+
+  --harbor: #7fa8e6;
+  --tide: #3cc0b9;
+  --beacon: #f0a747;
+
+  --status-warn-bg: #3b2b12;
+  --status-warn-fg: #f3b85b;
+  --status-ok-bg: #143321;
+  --status-ok-fg: #63cb92;
+  --status-err-bg: #3e1915;
+  --status-err-fg: #ff8c7e;
+  --status-lumi-bg: #272347;
+  --status-lumi-fg: #b3a8f7;
+
+  --chart-1: #e4e6eb;
+  --chart-pending: #45474e;
+  --plat-tiktok: #d8d8cf;
+  --plat-youtube: #dc869c;
+  --plat-instagram: #f2d58a;
+  --plat-facebook: #9eb0b4;
+  --plat-threads: #a99bc9;
+  --plat-meta: #9eb0b4;
+  --plat-other: #6e717a;
+}
+
+* {
+  border-color: var(--border);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-feature-settings:
+    "tnum" on,
+    "cv02" on;
+  -webkit-font-smoothing: antialiased;
+}
+
+.titlebar-drag {
+  -webkit-app-region: drag;
+}
+
+.titlebar-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Orca 风格极细滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 999px;
+}
+
+*:hover::-webkit-scrollbar-thumb {
+  background: rgba(128, 136, 152, 0.28);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 136, 152, 0.48);
+}
+
+.composer-shadow {
+  box-shadow:
+    0 0 0 1px var(--border),
+    0 12px 36px -12px rgba(0, 0, 0, 0.45);
+}
+
+:root:not(.dark) .composer-shadow {
+  box-shadow:
+    0 0 0 1px var(--border),
+    0 10px 28px -12px rgba(15, 23, 42, 0.14);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.soft-card {
+  background: var(--card);
+  border-radius: 16px;
+  box-shadow:
+    0 1px 2px rgb(15 23 42 / 0.04),
+    0 8px 24px -18px rgb(15 23 42 / 0.16);
+}
+
+.dark .soft-card {
+  box-shadow:
+    0 1px 2px rgb(0 0 0 / 0.25),
+    0 8px 24px -18px rgb(0 0 0 / 0.45);
+}
+
+@custom-variant data-open (&:where([data-state="open"], [data-open]:not([data-open="false"])));
+@custom-variant data-closed (
+  &:where([data-state="closed"], [data-closed]:not([data-closed="false"]))
+);

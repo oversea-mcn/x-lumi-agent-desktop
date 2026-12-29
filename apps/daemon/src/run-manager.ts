@@ -1,0 +1,369 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  appendMessage,
+  appendRunEvent,
+  createApproval,
+  createKnowledgeDoc,
+  createRun,
+  createScheduledTask,
+  finishRun,
+  getSession,
+  getWorkspace,
+  listMessages,
+  listScheduledTasks,
+  type StoredRunEvent,
+  searchKnowledgeDocs,
+} from "@lumi-desktop/db";
+import type { LumiAgentEngine } from "@lumi-desktop/engine-core";
+import {
+  type EngineKind,
+  type ExecutionTarget,
+  type LumiRunEvent,
+  type ModelConfig,
+  makeId,
+} from "@lumi-desktop/shared";
+import { listBuiltinSkills, loadBuiltinSkill } from "@lumi-desktop/tools-lumi";
+import type { LumiCloudAccountStore } from "./lumi-cloud.ts";
+import type { InMemorySecretStore } from "./secrets.ts";
+
+export type RunEventListener = (stored: StoredRunEvent) => void;
+
+const DEFAULT_SYSTEM_PROMPT = `你是 Lumi Desktop 的海外社媒 AI 运营助手，运行在用户的本机。
+工作原则：
+1. 充分利用本机工作区里的视频、图片、字幕素材：优先用 list_workspace_media / probe_media / extract_video_frames / run_workspace_bash 完成本机分析与剪辑，不把大文件往云端搬。
+2. 写作与运营前先检索品牌知识库（search_knowledge），并按需加载内置专业技能手册（list_skills / load_skill，如 reels_scripting、platform_adapter、publishing、review、comment_reply）。
+3. 发布前务必调用 platform_capability 和 review_content 检查字数上限与合规风险。
+4. 所有对外发布和评论回复一律通过 propose_publish / propose_comment_reply 生成待签核卡，绝不伪造已发布或已回复。
+5. 需要定期重复执行的运营工作，可用 create_scheduled_task 帮用户建本地定时任务。
+6. 回复用短句、具体事实、明确下一步，不出现底层技术术语。`;
+
+export class RunManager {
+  private readonly listeners = new Map<string, Set<RunEventListener>>();
+  private readonly activeRuns = new Map<
+    string,
+    { engine: LumiAgentEngine; abort: AbortController; workspaceId: string }
+  >();
+
+  constructor(
+    private readonly sqlite: DatabaseSync,
+    private readonly engines: Map<EngineKind, LumiAgentEngine>,
+    private readonly secrets: InMemorySecretStore,
+    private readonly lumiCloud?: LumiCloudAccountStore,
+  ) {}
+
+  subscribe(runId: string, listener: RunEventListener): () => void {
+    let set = this.listeners.get(runId);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(runId, set);
+    }
+    set.add(listener);
+    return () => {
+      set?.delete(listener);
+      if (set && set.size === 0) {
+        this.listeners.delete(runId);
+      }
+    };
+  }
+
+  private emit(event: LumiRunEvent): StoredRunEvent {
+    const stored = appendRunEvent(this.sqlite, event);
+    const set = this.listeners.get(event.runId);
+    if (set) {
+      for (const listener of set) {
+        listener(stored);
+      }
+    }
+    return stored;
+  }
+
+  startTurn(input: {
+    sessionId: string;
+    prompt: string;
+    engineOverride?: EngineKind;
+    modelOverride?: ModelConfig;
+    executionTarget?: ExecutionTarget;
+    wslDistro?: string;
+    onSettled?: (result: { status: string; assistantText: string; errorMessage?: string }) => void;
+  }): { runId: string } {
+    const session = getSession(this.sqlite, input.sessionId);
+    if (!session) throw new Error(`找不到会话: ${input.sessionId}`);
+    const workspace = getWorkspace(this.sqlite, session.workspaceId);
+    if (!workspace) throw new Error(`找不到工作区: ${session.workspaceId}`);
+
+    const engineKind = input.engineOverride ?? session.engineKind ?? workspace.defaultEngine;
+    const engine = this.engines.get(engineKind);
+    if (!engine) throw new Error(`不支持的引擎类型: ${engineKind}`);
+
+    const runId = makeId("run");
+    const history = listMessages(this.sqlite, session.id)
+      .filter(
+        (m): m is typeof m & { role: "user" | "assistant" } =>
+          m.role === "user" || m.role === "assistant",
+      )
+      .map((m) => ({
+        role: m.role,
+        content: m.contentText,
+        createdAt: m.createdAt,
+      }));
+
+    appendMessage(this.sqlite, {
+      sessionId: session.id,
+      runId,
+      role: "user",
+      contentText: input.prompt,
+    });
+
+    createRun(this.sqlite, {
+      id: runId,
+      sessionId: session.id,
+      workspaceId: workspace.id,
+      engineKind,
+      prompt: input.prompt,
+    });
+
+    const abort = new AbortController();
+    this.activeRuns.set(runId, { engine, abort, workspaceId: workspace.id });
+
+    const model = input.modelOverride ?? workspace.defaultModel;
+
+    // 如果用户以 `/skill_name ...` 开头，自动加载该技能手册拼入本回合指引
+    let skillInjectSection = "";
+    const slashMatch = /^\/([a-zA-Z0-9_-]+)/.exec(input.prompt.trim());
+    if (slashMatch?.[1]) {
+      const loaded = loadBuiltinSkill(slashMatch[1]);
+      if (loaded) {
+        skillInjectSection = `\n\n## 当前用户已激活运营技能：/${loaded.meta.name}\n${loaded.content.slice(0, 12_000)}`;
+      }
+    }
+
+    const availableSkillsLine = listBuiltinSkills()
+      .map((s) => s.name)
+      .join(", ");
+
+    void (async () => {
+      try {
+        // 复用 Lumi 云端品牌知识库与社媒账号：同步只读镜像到工作区 .lumi/knowledge/ 并注入上下文
+        let cloudContextSection = "";
+        let cloudKnowledgeDocs: Array<{
+          filename: string;
+          area: string;
+          title: string;
+          summary: string;
+          content: string;
+        }> = [];
+        if (this.lumiCloud?.isSignedIn()) {
+          const [kbDocs, conns] = await Promise.all([
+            this.lumiCloud.fetchWorkspaceKnowledge(workspace.id),
+            this.lumiCloud.fetchWorkspaceConnections(workspace.id),
+          ]);
+          cloudKnowledgeDocs = kbDocs;
+          if (kbDocs.length > 0) {
+            try {
+              const kbDir = join(workspace.rootDir, ".lumi", "knowledge");
+              mkdirSync(kbDir, { recursive: true });
+              for (const doc of kbDocs) {
+                const safeName = basename(doc.filename).replace(/[^a-zA-Z0-9._-]/g, "_");
+                if (safeName) {
+                  writeFileSync(join(kbDir, safeName), doc.content, "utf-8");
+                }
+              }
+            } catch {
+              // 目录不可写时不阻塞回合
+            }
+            const kbSummaryLines = kbDocs
+              .slice(0, 12)
+              .map(
+                (d) =>
+                  `- [${d.area}] ${d.title}（.lumi/knowledge/${basename(d.filename)}）：${d.summary.slice(0, 140)}`,
+              );
+            cloudContextSection += `\n\n## 当前品牌云端知识库（已同步至工作区 .lumi/knowledge/）\n${kbSummaryLines.join("\n")}`;
+          }
+          const activeConns = conns.filter((c) => !c.disabled);
+          if (activeConns.length > 0) {
+            const connLines = activeConns
+              .slice(0, 20)
+              .map(
+                (c) => `- ${c.platform}: ${c.displayName}${c.username ? ` (@${c.username})` : ""}`,
+              );
+            cloudContextSection += `\n\n## 当前品牌已绑定海外社媒账号\n${connLines.join("\n")}`;
+          }
+        }
+
+        const result = await engine.runTurn({
+          runId,
+          workspaceId: workspace.id,
+          sessionId: session.id,
+          workspaceDir: workspace.rootDir,
+          extraMountDirs: workspace.extraMountDirs,
+          prompt: input.prompt,
+          history,
+          model,
+          executionTarget: input.executionTarget,
+          wslDistro: input.wslDistro,
+          systemPrompt: `${DEFAULT_SYSTEM_PROMPT}\n\n当前品牌空间：${workspace.name}${workspace.brandTag ? `（${workspace.brandTag}）` : ""}\n本机素材目录：${workspace.rootDir}\n内置运营技能清单：${availableSkillsLine}${cloudContextSection}${skillInjectSection}`,
+          secrets: this.secrets,
+          knowledge: {
+            search: (query) => {
+              const q = query.trim().toLowerCase();
+              const now = Date.now();
+              const cloudMatches = cloudKnowledgeDocs
+                .filter(
+                  (d) =>
+                    !q ||
+                    d.title.toLowerCase().includes(q) ||
+                    d.content.toLowerCase().includes(q) ||
+                    d.filename.toLowerCase().includes(q),
+                )
+                .slice(0, 6)
+                .map((d) => ({
+                  doc: {
+                    id: d.filename,
+                    workspaceId: workspace.id,
+                    category: "brand_profile" as const,
+                    title: d.title,
+                    content: d.content,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                  snippets: [d.summary || d.content.slice(0, 220)],
+                }));
+              if (cloudMatches.length > 0) return cloudMatches;
+              return searchKnowledgeDocs(this.sqlite, workspace.id, query);
+            },
+            save: (doc) =>
+              createKnowledgeDoc(this.sqlite, {
+                id: makeId("kno"),
+                workspaceId: workspace.id,
+                category: doc.category,
+                title: doc.title,
+                content: doc.content,
+              }),
+          },
+          tasks: {
+            list: () => listScheduledTasks(this.sqlite, workspace.id),
+            create: (task) =>
+              createScheduledTask(this.sqlite, {
+                id: makeId("tsk"),
+                workspaceId: workspace.id,
+                name: task.name,
+                prompt: task.prompt,
+                intervalMinutes: task.intervalMinutes,
+              }),
+          },
+          approvals: {
+            createPublishApproval: async (prop) => {
+              const approvalId = makeId("apr");
+              const card = createApproval(this.sqlite, {
+                id: approvalId,
+                workspaceId: prop.workspaceId,
+                sessionId: prop.sessionId,
+                runId: prop.runId,
+                kind: "social_publish",
+                idempotencyKey: `pub_${approvalId}`,
+                summary: prop.summary,
+                frozenPayload: prop.payload,
+              });
+              return {
+                approvalId: card.id,
+                kind: "social_publish",
+                summary: card.summary,
+              };
+            },
+            createCommentReplyApproval: async (prop) => {
+              const approvalId = makeId("apr");
+              const card = createApproval(this.sqlite, {
+                id: approvalId,
+                workspaceId: prop.workspaceId,
+                sessionId: prop.sessionId,
+                runId: prop.runId,
+                kind: "comment_reply",
+                idempotencyKey: `cmt_${prop.payload.commentId}_${approvalId}`,
+                summary: prop.summary,
+                frozenPayload: prop.payload,
+              });
+              return {
+                approvalId: card.id,
+                kind: "comment_reply",
+                summary: card.summary,
+              };
+            },
+          },
+          abortSignal: abort.signal,
+          onEvent: (ev) => {
+            this.emit(ev);
+          },
+        });
+
+        if (result.assistantText.trim()) {
+          appendMessage(this.sqlite, {
+            sessionId: session.id,
+            runId,
+            role: "assistant",
+            contentText: result.assistantText,
+            meta: { status: result.status },
+          });
+        }
+
+        finishRun(this.sqlite, runId, result.status, result.errorMessage);
+        this.emit({
+          type: "run_done",
+          runId,
+          status: result.status,
+          error: result.errorMessage,
+          at: Date.now(),
+        });
+        input.onSettled?.({
+          status: result.status,
+          assistantText: result.assistantText,
+          errorMessage: result.errorMessage,
+        });
+      } catch (err) {
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        finishRun(this.sqlite, runId, "failed", errorMessage);
+        this.emit({
+          type: "run_done",
+          runId,
+          status: "failed",
+          error: errorMessage,
+          at: Date.now(),
+        });
+        input.onSettled?.({ status: "failed", assistantText: "", errorMessage });
+      } finally {
+        this.activeRuns.delete(runId);
+      }
+    })();
+
+    return { runId };
+  }
+
+  async steer(runId: string, text: string): Promise<boolean> {
+    const active = this.activeRuns.get(runId);
+    if (!active?.engine.steer) return false;
+    const accepted = await active.engine.steer(runId, text);
+    if (accepted) {
+      this.emit({ type: "steer_accepted", runId, text, at: Date.now() });
+    }
+    return accepted;
+  }
+
+  async followUp(runId: string, text: string): Promise<boolean> {
+    const active = this.activeRuns.get(runId);
+    if (!active?.engine.followUp) return false;
+    return active.engine.followUp(runId, text);
+  }
+
+  async cancel(runId: string): Promise<boolean> {
+    const active = this.activeRuns.get(runId);
+    if (!active) return false;
+    active.abort.abort();
+    await active.engine.cancel(runId);
+    return true;
+  }
+
+  listActiveRunIds(): string[] {
+    return [...this.activeRuns.keys()];
+  }
+}

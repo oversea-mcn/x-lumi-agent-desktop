@@ -1,0 +1,39 @@
+{
+  "name": "x-lumi-agent-desktop",
+  "version": "0.1.0",
+  "description": "Local-first cross-platform AI operations desktop client for overseas social media (Lumi Desktop)",
+  "author": "Lumi Contributors",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@9.5.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev:daemon": "pnpm --filter @lumi-desktop/daemon dev",
+    "dev": "pnpm --filter @lumi-desktop/desktop dev",
+    "dev:website": "pnpm --filter @lumi-desktop/website dev",
+    "dev:all": "pnpm --parallel --filter @lumi-desktop/daemon --filter @lumi-desktop/desktop dev",
+    "build:daemon": "node scripts/build-daemon.mjs",
+    "build:website": "pnpm --filter @lumi-desktop/website build",
+    "build": "pnpm build:daemon && pnpm --filter @lumi-desktop/desktop build",
+    "package:dir": "pnpm build && pnpm --filter @lumi-desktop/desktop exec electron-builder --dir --config electron-builder.yml",
+    "package:mac": "pnpm build && pnpm --filter @lumi-desktop/desktop exec electron-builder --mac --config electron-builder.yml --publish never",
+    "package:win": "pnpm build && pnpm --filter @lumi-desktop/desktop exec electron-builder --win --config electron-builder.yml --publish never",
+    "package:linux": "pnpm build && pnpm --filter @lumi-desktop/desktop exec electron-builder --linux --config electron-builder.yml --publish never",
+    "release": "node scripts/release.mjs",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "lint": "biome check .",
+    "format": "biome check --write ."
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.0",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}
