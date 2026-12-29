@@ -214,8 +214,10 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate or merge SHA256SUMS.txt
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         working-directory: release-assets
         run: |
           shopt -s nullglob
@@ -224,7 +226,14 @@ jobs:
             echo "No platform installers were built" >&2
             exit 1
           fi
-          sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha256sum "${files[@]}" > SHA256SUMS.new
+          if gh release download "${{ needs.verify.outputs.tag }}" -R "${{ github.repository }}" -p SHA256SUMS.txt -O SHA256SUMS.prev 2>/dev/null; then
+            awk 'NR==FNR { seen[$2]=1; next } !seen[$2]' SHA256SUMS.new SHA256SUMS.prev > SHA256SUMS.kept
+            cat SHA256SUMS.kept SHA256SUMS.new | sort -k2 > SHA256SUMS.txt
+            rm -f SHA256SUMS.prev SHA256SUMS.kept SHA256SUMS.new
+          else
+            mv SHA256SUMS.new SHA256SUMS.txt
+          fi
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
