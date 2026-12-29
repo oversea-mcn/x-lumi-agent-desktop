@@ -451,7 +451,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle(
     "lumi:getDaemonUrl",
-    () => hostManager?.getActiveDaemonUrl() ?? "http://127.0.0.1:18700",
+    async () => (await hostManager?.resolveLiveDaemonUrl()) ?? "http://127.0.0.1:18700",
   );
 
   ipcMain.handle("lumi:getHostStatus", async () => {
@@ -647,18 +647,21 @@ app.whenReady().then(() => {
     }
   });
 
-  // Windows 睡眠 / macOS 合盖唤醒后通知所有在线 Daemon 安全回收执行中断的签核单（绝不自动重试）
+  // Windows 睡眠 / macOS 合盖唤醒后先确保活跃 Daemon（含 WSL）在线并同步凭据，再安全回收执行中断的签核单（绝不自动重试）
   powerMonitor.on("resume", () => {
-    const urls = hostManager?.getAllLiveDaemonUrls() ?? ["http://127.0.0.1:18700"];
-    for (const u of urls) {
-      void fetch(`${u}/api/system/power-resume`, { method: "POST" }).catch(() => undefined);
-    }
+    void (async () => {
+      await hostManager?.ensureActiveDaemon();
+      const urls = hostManager?.getAllLiveDaemonUrls() ?? ["http://127.0.0.1:18700"];
+      for (const u of urls) {
+        void fetch(`${u}/api/system/power-resume`, { method: "POST" }).catch(() => undefined);
+      }
+    })();
   });
 
   createMainWindow();
 
   app.on("activate", () => {
-    void hostManager?.ensureLocalDaemon();
+    void hostManager?.ensureActiveDaemon();
     if (BrowserWindow.getAllWindows().length === 0) {
       createMainWindow();
     }

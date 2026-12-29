@@ -666,12 +666,20 @@ export function OpsView({
     );
   }
 
+  const isWinOverlay =
+    typeof window !== "undefined" &&
+    (window as { lumiDesktop?: { platform?: string } }).lumiDesktop?.platform === "win32";
+
   return (
     <CallerContext.Provider value={identity}>
       <div className="h-full overflow-y-auto px-7 py-5 [scrollbar-gutter:stable]">
         <div className="mx-auto flex w-full max-w-[1280px] flex-col gap-4">
-          {/* 顶部一行：工作台 + 下划线 Tab + 右侧操作（对齐最新原型 OpsView） */}
-          <div className="flex min-h-11 flex-wrap items-stretch justify-between gap-3 border-b border-border/80">
+          {/* 顶部一行：工作台 + 下划线 Tab + 右侧操作（Windows 留出右上角窗口按钮边距） */}
+          <div
+            className={`flex min-h-11 flex-wrap items-stretch justify-between gap-3 border-b border-border/80 ${
+              isWinOverlay ? "pr-[148px]" : ""
+            }`}
+          >
             <div className="flex flex-wrap items-stretch gap-4">
               <h1 className="flex items-center pt-0.5 pb-2.5 text-[20px] font-semibold tracking-tight text-foreground">
                 工作台

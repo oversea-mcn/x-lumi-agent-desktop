@@ -85,12 +85,20 @@ export function UnifiedAssetsView({
     return `${daemonBase}/api/workspaces/${encodeURIComponent(localWorkspace.id)}/media/file?path=${encodeURIComponent(item.path)}`;
   };
 
+  const isWinOverlay =
+    typeof window !== "undefined" &&
+    (window as { lumiDesktop?: { platform?: string } }).lumiDesktop?.platform === "win32";
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
-      {/* 顶栏 1:1 对齐 x-lumi-agent/apps/web/src/views/assets-view.tsx */}
+      {/* 顶栏 1:1 对齐 x-lumi-agent/apps/web/src/views/assets-view.tsx（Windows 留出右上角窗口按钮边距） */}
       <div className="shrink-0 border-b border-border/80 bg-background px-7 pt-5">
         <div className="mx-auto flex w-full max-w-[1280px] flex-col gap-3">
-          <div className="flex min-h-9 flex-wrap items-center justify-between gap-3">
+          <div
+            className={`flex min-h-9 flex-wrap items-center justify-between gap-3 ${
+              isWinOverlay ? "pr-[148px]" : ""
+            }`}
+          >
             <h1 className="text-[20px] font-semibold tracking-tight text-foreground">资产库</h1>
 
             {tab === "materials" ? (

@@ -913,10 +913,18 @@ export function AnalyticsView({
       ? `包含多币种账户(${currencies.join(" / ")}),当前按原数值直接合计`
       : "每天实际广告花费";
 
+  const isWinOverlay =
+    typeof window !== "undefined" &&
+    (window as { lumiDesktop?: { platform?: string } }).lumiDesktop?.platform === "win32";
+
   return (
     <div className="h-full overflow-y-auto px-7 pb-12 [scrollbar-gutter:stable]">
       <div className="mx-auto w-full max-w-[1280px]">
-        <header className="sticky top-0 z-10 border-b border-border/80 bg-background/95 pt-5 pb-3 backdrop-blur-sm">
+        <header
+          className={`sticky top-0 z-10 border-b border-border/80 bg-background/95 pt-5 pb-3 backdrop-blur-sm ${
+            isWinOverlay ? "pr-[148px]" : ""
+          }`}
+        >
           <div className="flex min-h-8.5 w-full flex-wrap items-center gap-3">
             <h1 className="mr-auto text-[20px] font-semibold tracking-tight text-foreground">
               数据看板

@@ -86,12 +86,102 @@ async function probeDaemonHealth(
   }
 }
 
+export interface WslDaemonScriptOptions {
+  wslPort: number;
+  bundlePathWsl?: string | null;
+  skillsDirWsl?: string | null;
+  fallbackRepoWsl: string;
+  hostProxy?: string | null;
+}
+
+/**
+ * 生成在 WSL 发行版内部执行的 Daemon 启动脚本（纯函数，便于单测）：
+ * 1. 先定位 Node 22+ 并配置代理（必须在 `exec` 之前，否则打包版 daemon.mjs 拿不到宿主机代理）；
+ * 2. 将 Windows `/mnt/c/...` 下的打包 `daemon.mjs` 与 `skills/` 同步复制到 WSL 原生 ext4 目录
+ *    `~/.local/share/lumi-desktop/runtime/` 再运行，避免休眠/升级时 DrvFs 跨文件系统句柄失效；
+ * 3. 将 stdout/stderr 重定向到 `~/.local/share/lumi-desktop/daemon.log`（超过 2MB 自动轮转），
+ *    彻底杜绝无人消费的 64KB stderr 管道死锁或 SIGPIPE 崩溃。
+ */
+export function buildWslDaemonScript(opts: WslDaemonScriptOptions): string {
+  const b64Bundle = opts.bundlePathWsl
+    ? Buffer.from(opts.bundlePathWsl, "utf8").toString("base64")
+    : "";
+  const b64Skills = opts.skillsDirWsl
+    ? Buffer.from(opts.skillsDirWsl, "utf8").toString("base64")
+    : "";
+  const b64FallbackRepo = Buffer.from(opts.fallbackRepoWsl, "utf8").toString("base64");
+  const b64Proxy = opts.hostProxy ? Buffer.from(opts.hostProxy, "utf8").toString("base64") : "";
+
+  const lines: string[] = [
+    "set -e",
+    'export PATH="$HOME/.local/bin:$HOME/.volta/bin:$HOME/.local/share/pnpm:/usr/local/bin:$PATH"',
+    'DATA_DIR="$HOME/.local/share/lumi-desktop"',
+    'RUNTIME_DIR="$DATA_DIR/runtime"',
+    'LOG_FILE="$DATA_DIR/daemon.log"',
+    'mkdir -p "$RUNTIME_DIR"',
+    'if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 2097152 ]; then mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || : > "$LOG_FILE"; fi',
+    'exec >>"$LOG_FILE" 2>&1',
+    'NODE_BIN=""',
+    'for cand in "$HOME"/.nvm/versions/node/v22*/bin/node "$HOME"/.nvm/versions/node/v23*/bin/node "$HOME"/.nvm/versions/node/v24*/bin/node "$HOME/.volta/bin/node" "$(command -v node 2>/dev/null || true)"; do',
+    '  if [ -n "$cand" ] && [ -x "$cand" ]; then NODE_BIN="$cand"; break; fi',
+    "done",
+    'if [ -z "$NODE_BIN" ]; then echo "[lumi-wsl] missing node 22+"; exit 1; fi',
+    `export LUMI_DAEMON_PORT="${opts.wslPort}"`,
+    'export LUMI_DAEMON_HOST="127.0.0.1"',
+  ];
+
+  // 必须在任何 exec 之前注入宿主机代理，确保打包版 daemon.mjs 与开发版 tsx 都能拿到代理配置
+  if (b64Proxy) {
+    lines.push(
+      `HOST_PROXY=$(printf '%s' '${b64Proxy}' | base64 -d)`,
+      "LUMI_GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}')",
+      'if [ -n "$LUMI_GW" ]; then HOST_PROXY=$(printf "%s" "$HOST_PROXY" | sed -E "s#(https?://)(127\\.0\\.0\\.1|localhost)#\\1$LUMI_GW#"); fi',
+      'export HTTP_PROXY="$HOST_PROXY" HTTPS_PROXY="$HOST_PROXY" http_proxy="$HOST_PROXY" https_proxy="$HOST_PROXY" NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1"',
+    );
+  } else {
+    lines.push('export NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1"');
+  }
+
+  // 同步 skills 到 WSL 原生 ext4 目录
+  if (b64Skills) {
+    lines.push(
+      `SRC_SKILLS=$(printf '%s' '${b64Skills}' | base64 -d)`,
+      'if [ -d "$SRC_SKILLS" ]; then rm -rf "$RUNTIME_DIR/skills.tmp" && cp -r "$SRC_SKILLS" "$RUNTIME_DIR/skills.tmp" && rm -rf "$RUNTIME_DIR/skills" && mv "$RUNTIME_DIR/skills.tmp" "$RUNTIME_DIR/skills"; fi',
+      'if [ -d "$RUNTIME_DIR/skills" ]; then export LUMI_SKILLS_DIR="$RUNTIME_DIR/skills"; elif [ -d "$SRC_SKILLS" ]; then export LUMI_SKILLS_DIR="$SRC_SKILLS"; fi',
+    );
+  }
+
+  // 同步打包版 daemon.mjs 到 WSL 原生 ext4 目录再启动，避免跨 /mnt/c 运行句柄失效
+  if (b64Bundle) {
+    lines.push(
+      `SRC_BUNDLE=$(printf '%s' '${b64Bundle}' | base64 -d)`,
+      'STAGED_BUNDLE="$RUNTIME_DIR/daemon.mjs"',
+      'if [ -f "$SRC_BUNDLE" ]; then if ! cmp -s "$SRC_BUNDLE" "$STAGED_BUNDLE" 2>/dev/null; then cp -f "$SRC_BUNDLE" "$STAGED_BUNDLE.tmp" && mv -f "$STAGED_BUNDLE.tmp" "$STAGED_BUNDLE"; fi; fi',
+      'if [ -f "$STAGED_BUNDLE" ]; then cd "$RUNTIME_DIR" && exec "$NODE_BIN" "$STAGED_BUNDLE"; fi',
+    );
+  }
+
+  lines.push(
+    `FALLBACK_REPO=$(printf '%s' '${b64FallbackRepo}' | base64 -d)`,
+    'REPO_DIR=""',
+    'if [ -d "$HOME/x-lumi-agent-desktop/apps/daemon" ] && [ -d "$HOME/x-lumi-agent-desktop/node_modules/.pnpm" ]; then REPO_DIR="$HOME/x-lumi-agent-desktop"; elif [ -d "$FALLBACK_REPO/apps/daemon" ]; then REPO_DIR="$FALLBACK_REPO"; fi',
+    'if [ -z "$REPO_DIR" ]; then echo "[lumi-wsl] missing daemon repo"; exit 1; fi',
+    'TSX_CLI=$(ls "$REPO_DIR"/node_modules/.pnpm/tsx@*/node_modules/tsx/dist/cli.mjs 2>/dev/null | head -n1)',
+    'if [ -z "$TSX_CLI" ]; then echo "[lumi-wsl] missing tsx"; exit 1; fi',
+    'cd "$REPO_DIR/apps/daemon"',
+    'exec "$NODE_BIN" "$TSX_CLI" "$REPO_DIR/apps/daemon/src/main.ts"',
+  );
+
+  return `${lines.join("\n")}\n`;
+}
+
 /**
  * Orca 同款双宿主 Daemon 管理器：
  * 1. 本机 Daemon（Windows / macOS / Linux，默认 18700）：Electron 启动时自动检测并托管。
  * 2. WSL 原生 Daemon（运行在 WSL 发行版内部，监听 18710）：
  *    彻底避开从 Windows 跨界拼 `wsl.exe` 命令行参数；优先直连 WSL2 localhost 转发，
- *    若宿主机禁用了 localhost 转发则自动回退到 Orca 同款 `wsl.exe` TCP stdio 桥。
+ *    若宿主机禁用了 localhost 转发则自动回退到 Orca 同款 `wsl.exe` TCP stdio 桥；
+ *    内置探活看门狗与非预期退出自动拉起 + 凭据重同步。
  */
 export class DaemonHostManager {
   private activeTarget: HostTarget = "local";
@@ -102,6 +192,13 @@ export class DaemonHostManager {
   private wslBridgeServer: Server | null = null;
   private localChild: ChildProcess | null = null;
   private wslChild: ChildProcess | null = null;
+  private shuttingDown = false;
+  private wslStartingPromise: Promise<void> | null = null;
+  private activeRecoverPromise: Promise<boolean> | null = null;
+  private wslRestartAttempts = 0;
+  private wslRestartTimer: ReturnType<typeof setTimeout> | null = null;
+  private localRestartTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private readonly onDaemonReady: (daemonUrl: string) => Promise<void>;
 
   constructor(
@@ -116,6 +213,81 @@ export class DaemonHostManager {
       return this.wslDaemonUrl;
     }
     return this.localDaemonUrl;
+  }
+
+  /**
+   * 获取当前活跃 Daemon 地址，并在活跃 WSL Daemon 意外退出时按需自动拉起与重注凭据。
+   * 正常在线且托管子进程存活时零延迟直接返回。
+   */
+  async resolveLiveDaemonUrl(): Promise<string> {
+    if (this.activeTarget === "wsl" && this.activeDistro && !this.shuttingDown) {
+      const childAlive = Boolean(
+        this.wslChild && !this.wslChild.killed && this.wslChild.exitCode === null,
+      );
+      if (!childAlive) {
+        const current = this.wslDaemonUrl ?? `http://127.0.0.1:${WSL_DAEMON_PORT}`;
+        if (!(await probeDaemonHealth(current, "wsl")).ok) {
+          await this.ensureActiveDaemon();
+        }
+      }
+    }
+    return this.getActiveDaemonUrl();
+  }
+
+  /** 确保当前活跃宿主（本机或 WSL）在线并已同步凭据（供看门狗、休眠唤醒与掉线自愈共用）。 */
+  async ensureActiveDaemon(): Promise<boolean> {
+    if (this.shuttingDown) return false;
+    if (this.activeRecoverPromise) return this.activeRecoverPromise;
+
+    const task = (async () => {
+      if (this.activeTarget === "wsl" && this.activeDistro && process.platform === "win32") {
+        return this.ensureWslDaemon(this.activeDistro);
+      }
+      return this.ensureLocalDaemon();
+    })().finally(() => {
+      if (this.activeRecoverPromise === task) this.activeRecoverPromise = null;
+    });
+
+    this.activeRecoverPromise = task;
+    return task;
+  }
+
+  private startWslWatchdog(): void {
+    if (this.watchdogTimer || this.shuttingDown) return;
+    this.watchdogTimer = setInterval(() => {
+      if (this.shuttingDown || this.activeTarget !== "wsl" || !this.activeDistro) {
+        this.stopWslWatchdog();
+        return;
+      }
+      const url = this.wslDaemonUrl ?? `http://127.0.0.1:${WSL_DAEMON_PORT}`;
+      void probeDaemonHealth(url, "wsl").then((probe) => {
+        if (!probe.ok && !this.shuttingDown && this.activeTarget === "wsl") {
+          void this.ensureActiveDaemon();
+        }
+      });
+    }, 20_000);
+    this.watchdogTimer.unref();
+  }
+
+  private stopWslWatchdog(): void {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
+  private scheduleWslRestart(): void {
+    if (this.shuttingDown || this.activeTarget !== "wsl" || !this.activeDistro) return;
+    if (this.wslRestartTimer) return;
+    const delayMs = Math.min(1000 * 2 ** this.wslRestartAttempts, 15_000);
+    this.wslRestartAttempts = Math.min(this.wslRestartAttempts + 1, 5);
+    this.wslRestartTimer = setTimeout(() => {
+      this.wslRestartTimer = null;
+      if (!this.shuttingDown && this.activeTarget === "wsl" && this.activeDistro) {
+        void this.ensureActiveDaemon();
+      }
+    }, delayMs);
+    this.wslRestartTimer.unref();
   }
 
   getAllLiveDaemonUrls(): string[] {
@@ -299,6 +471,15 @@ export class DaemonHostManager {
       this.localChild = child;
       child.on("exit", () => {
         if (this.localChild === child) this.localChild = null;
+        if (!this.shuttingDown && this.activeTarget === "local" && !this.localRestartTimer) {
+          this.localRestartTimer = setTimeout(() => {
+            this.localRestartTimer = null;
+            if (!this.shuttingDown && this.activeTarget === "local") {
+              void this.ensureLocalDaemon();
+            }
+          }, 1500);
+          this.localRestartTimer.unref();
+        }
       });
     } else {
       child.unref();
@@ -316,77 +497,94 @@ export class DaemonHostManager {
 
   /**
    * 在 WSL 发行版内部原生拉起并常驻托管 Lumi Daemon（监听 127.0.0.1:18710）。
-   * 由 Electron 主进程直接持有 `wsl.exe` 子进程（参考 Orca `wsl-distro-holder`），
-   * 避免 `nohup ... &` 退出后被 WSL 回收，并用 Base64 单行传脚本杜绝命令行转义问题。
+   * - 由 Electron 主进程直接持有 `wsl.exe` 子进程，避免 `nohup ... &` 退出后被 WSL 回收；
+   * - 将打包 `daemon.mjs` 与 `skills/` 同步至 WSL 原生 ext4 目录并把日志落盘，杜绝 64KB stderr 管道死锁；
+   * - 非预期退出时自动带指数退避重拉并重注凭据。
    */
-  private startWslNativeDaemon(distro: string): void {
+  private async startWslNativeDaemon(distro: string): Promise<void> {
     if (this.wslChild && !this.wslChild.killed && this.wslChild.exitCode === null) {
       return;
     }
+    if (this.wslStartingPromise) {
+      return this.wslStartingPromise;
+    }
 
-    const packaged = this.resolvePackagedDaemonBundle();
-    const b64Bundle = packaged
-      ? Buffer.from(windowsPathToWsl(packaged.bundlePath), "utf8").toString("base64")
-      : "";
-    const b64Skills = packaged?.skillsDir
-      ? Buffer.from(windowsPathToWsl(packaged.skillsDir), "utf8").toString("base64")
-      : "";
-    const winRepoAsWsl = windowsPathToWsl(this.repoRootDir);
-    const b64FallbackRepo = Buffer.from(winRepoAsWsl, "utf8").toString("base64");
+    const startTask = (async () => {
+      const packaged = this.resolvePackagedDaemonBundle();
+      const hostProxy = await resolveWindowsProxyUrl();
+      if (this.shuttingDown) return;
 
-    const scriptLines = [
-      "set -e",
-      'export PATH="$HOME/.local/bin:$HOME/.volta/bin:$HOME/.local/share/pnpm:/usr/local/bin:$PATH"',
-      'NODE_BIN=""',
-      'for cand in "$HOME"/.nvm/versions/node/v22*/bin/node "$HOME"/.nvm/versions/node/v23*/bin/node "$HOME"/.nvm/versions/node/v24*/bin/node "$HOME/.volta/bin/node" "$(command -v node 2>/dev/null || true)"; do',
-      '  if [ -n "$cand" ] && [ -x "$cand" ]; then NODE_BIN="$cand"; break; fi',
-      "done",
-      'if [ -z "$NODE_BIN" ]; then echo "missing node 22+" >&2; exit 1; fi',
-      'mkdir -p "$HOME/.local/share/lumi-desktop"',
-      `export LUMI_DAEMON_PORT="${WSL_DAEMON_PORT}"`,
-      'export LUMI_DAEMON_HOST="127.0.0.1"',
-      ...(b64Skills ? [`export LUMI_SKILLS_DIR=$(printf '%s' '${b64Skills}' | base64 -d)`] : []),
-      ...(b64Bundle
-        ? [
-            `BUNDLE_PATH=$(printf '%s' '${b64Bundle}' | base64 -d)`,
-            'if [ -f "$BUNDLE_PATH" ]; then exec "$NODE_BIN" "$BUNDLE_PATH"; fi',
-          ]
-        : []),
-      `FALLBACK_REPO=$(printf '%s' '${b64FallbackRepo}' | base64 -d)`,
-      'REPO_DIR=""',
-      'if [ -d "$HOME/x-lumi-agent-desktop/apps/daemon" ] && [ -d "$HOME/x-lumi-agent-desktop/node_modules/.pnpm" ]; then REPO_DIR="$HOME/x-lumi-agent-desktop"; elif [ -d "$FALLBACK_REPO/apps/daemon" ]; then REPO_DIR="$FALLBACK_REPO"; fi',
-      'if [ -z "$REPO_DIR" ]; then echo "missing daemon repo" >&2; exit 1; fi',
-      'TSX_CLI=$(ls "$REPO_DIR"/node_modules/.pnpm/tsx@*/node_modules/tsx/dist/cli.mjs 2>/dev/null | head -n1)',
-      'if [ -z "$TSX_CLI" ]; then echo "missing tsx" >&2; exit 1; fi',
-      'cd "$REPO_DIR/apps/daemon"',
-      'exec "$NODE_BIN" "$TSX_CLI" "$REPO_DIR/apps/daemon/src/main.ts"',
-    ];
+      const script = buildWslDaemonScript({
+        wslPort: WSL_DAEMON_PORT,
+        bundlePathWsl: packaged ? windowsPathToWsl(packaged.bundlePath) : null,
+        skillsDirWsl: packaged?.skillsDir ? windowsPathToWsl(packaged.skillsDir) : null,
+        fallbackRepoWsl: windowsPathToWsl(this.repoRootDir),
+        hostProxy: hostProxy ?? null,
+      });
 
-    void resolveWindowsProxyUrl().then((hostProxy) => {
-      const fullLines = [...scriptLines];
-      if (hostProxy) {
-        const b64Proxy = Buffer.from(hostProxy, "utf8").toString("base64");
-        fullLines.splice(
-          fullLines.length - 4,
-          0,
-          `HOST_PROXY=$(printf '%s' '${b64Proxy}' | base64 -d)`,
-          "LUMI_GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}')",
-          'if [ -n "$LUMI_GW" ]; then HOST_PROXY=$(printf "%s" "$HOST_PROXY" | sed -E "s#(https?://)(127\\.0\\.0\\.1|localhost)#\\1$LUMI_GW#"); fi',
-          'export HTTP_PROXY="$HOST_PROXY" HTTPS_PROXY="$HOST_PROXY" http_proxy="$HOST_PROXY" https_proxy="$HOST_PROXY" NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1"',
-        );
-      }
       const child = spawn(wslExeBinary(), ["-d", distro, "--", "bash", "-s"], {
-        stdio: ["pipe", "ignore", "pipe"],
+        stdio: ["pipe", "ignore", "ignore"],
         windowsHide: true,
         env: { ...process.env, WSL_UTF8: "1", WSLENV: "" },
       });
       this.wslChild = child;
-      child.stdin.write(`${fullLines.join("\n")}\n`);
+      child.stdin.write(script);
       child.stdin.end();
       child.on("exit", () => {
-        if (this.wslChild === child) this.wslChild = null;
+        if (this.wslChild === child) {
+          this.wslChild = null;
+          this.scheduleWslRestart();
+        }
       });
+      child.on("error", () => {
+        if (this.wslChild === child) {
+          this.wslChild = null;
+          this.scheduleWslRestart();
+        }
+      });
+    })().finally(() => {
+      if (this.wslStartingPromise === startTask) this.wslStartingPromise = null;
     });
+
+    this.wslStartingPromise = startTask;
+    return startTask;
+  }
+
+  private async ensureWslDaemon(distro: string): Promise<boolean> {
+    const directUrl = `http://127.0.0.1:${WSL_DAEMON_PORT}`;
+    let readyUrl: string | null = null;
+
+    if ((await probeDaemonHealth(directUrl, "wsl")).ok) {
+      readyUrl = directUrl;
+    } else if (this.wslDaemonUrl && (await probeDaemonHealth(this.wslDaemonUrl, "wsl")).ok) {
+      readyUrl = this.wslDaemonUrl;
+    } else {
+      await this.startWslNativeDaemon(distro);
+      for (let i = 0; i < 20; i += 1) {
+        if (this.shuttingDown) return false;
+        await new Promise((r) => setTimeout(r, 500));
+        if ((await probeDaemonHealth(directUrl, "wsl")).ok) {
+          readyUrl = directUrl;
+          break;
+        }
+      }
+      if (!readyUrl && !this.shuttingDown) {
+        const bridgedUrl = await this.startWslTcpStdioBridge(distro);
+        if ((await probeDaemonHealth(bridgedUrl, "wsl")).ok) {
+          readyUrl = bridgedUrl;
+        }
+      }
+    }
+
+    if (!readyUrl) {
+      return false;
+    }
+
+    this.wslDaemonUrl = readyUrl;
+    this.wslRestartAttempts = 0;
+    await this.onDaemonReady(readyUrl);
+    this.startWslWatchdog();
+    return true;
   }
 
   /**
@@ -449,6 +647,11 @@ export class DaemonHostManager {
   async switchHost(target: HostTarget, preferredDistro?: string | null): Promise<HostStatus> {
     if (target === "local" || process.platform !== "win32") {
       this.activeTarget = "local";
+      this.stopWslWatchdog();
+      if (this.wslRestartTimer) {
+        clearTimeout(this.wslRestartTimer);
+        this.wslRestartTimer = null;
+      }
       await this.ensureLocalDaemon();
       return this.getStatus();
     }
@@ -460,40 +663,27 @@ export class DaemonHostManager {
       throw new Error("未检测到可用的 WSL 发行版");
     }
 
-    const directUrl = `http://127.0.0.1:${WSL_DAEMON_PORT}`;
-    let readyUrl: string | null = null;
-
-    if ((await probeDaemonHealth(directUrl, "wsl")).ok) {
-      readyUrl = directUrl;
-    } else {
-      this.startWslNativeDaemon(distro);
-      for (let i = 0; i < 20; i += 1) {
-        await new Promise((r) => setTimeout(r, 500));
-        if ((await probeDaemonHealth(directUrl, "wsl")).ok) {
-          readyUrl = directUrl;
-          break;
-        }
-      }
-      if (!readyUrl) {
-        const bridgedUrl = await this.startWslTcpStdioBridge(distro);
-        if ((await probeDaemonHealth(bridgedUrl, "wsl")).ok) {
-          readyUrl = bridgedUrl;
-        }
-      }
-    }
-
-    if (!readyUrl) {
+    const ok = await this.ensureWslDaemon(distro);
+    if (!ok) {
       throw new Error(`无法连接到 WSL (${distro}) 内的 Lumi 后台服务`);
     }
 
     this.activeTarget = "wsl";
     this.activeDistro = distro;
-    this.wslDaemonUrl = readyUrl;
-    await this.onDaemonReady(readyUrl);
     return this.getStatus();
   }
 
   shutdown(): void {
+    this.shuttingDown = true;
+    this.stopWslWatchdog();
+    if (this.wslRestartTimer) {
+      clearTimeout(this.wslRestartTimer);
+      this.wslRestartTimer = null;
+    }
+    if (this.localRestartTimer) {
+      clearTimeout(this.localRestartTimer);
+      this.localRestartTimer = null;
+    }
     try {
       this.wslBridgeServer?.close();
     } catch {
