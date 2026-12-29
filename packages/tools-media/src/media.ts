@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, readdirSync, type Stats, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, type Stats, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { extname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -92,6 +92,24 @@ export interface LocalMediaCapabilities {
   hardwareEncoder: HardwareEncoderKind;
 }
 
+function isBundledBinArchCompatible(binDir: string): boolean {
+  const archFile = join(binDir, "arch.txt");
+  if (!existsSync(archFile)) return true;
+  try {
+    const builtTarget = readFileSync(archFile, "utf8").trim();
+    if (!builtTarget) return true;
+    const current = `${process.platform}-${process.arch}`;
+    if (builtTarget === current) return true;
+    // Apple Silicon 可通过 Rosetta 运行 darwin-x64，但 Intel Mac 不可运行 darwin-arm64
+    if (process.platform === "darwin" && process.arch === "arm64" && builtTarget === "darwin-x64") {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** 获取随应用内置的 FFmpeg / FFprobe 路径（用户无需手动安装任何音视频工具）。 */
 export function getBundledMediaBinaries(): {
   ffmpegPath: string | null;
@@ -99,27 +117,55 @@ export function getBundledMediaBinaries(): {
 } {
   let ffmpegPath: string | null = null;
   let ffprobePath: string | null = null;
-  try {
-    const raw = require("ffmpeg-static") as unknown;
-    if (typeof raw === "string" && existsSync(raw)) ffmpegPath = raw;
-  } catch {
-    // 忽略未安装静态包场景
+
+  // 1. 优先读取打包版 extraResources 注入的 LUMI_BIN_DIR
+  const envBinDir = process.env.LUMI_BIN_DIR?.trim();
+  if (envBinDir && existsSync(envBinDir) && isBundledBinArchCompatible(envBinDir)) {
+    const ext = process.platform === "win32" ? ".exe" : "";
+    const candFfmpeg = join(envBinDir, `ffmpeg${ext}`);
+    const candFfprobe = join(envBinDir, `ffprobe${ext}`);
+    if (existsSync(candFfmpeg)) ffmpegPath = candFfmpeg;
+    if (existsSync(candFfprobe)) ffprobePath = candFfprobe;
   }
-  try {
-    const raw = require("ffprobe-static") as { path?: unknown } | undefined;
-    if (typeof raw?.path === "string" && existsSync(raw.path)) ffprobePath = raw.path;
-  } catch {
-    // 忽略未安装静态包场景
+
+  // 2. 开发模式回退到 node_modules 静态包
+  if (!ffmpegPath) {
+    try {
+      const raw = require("ffmpeg-static") as unknown;
+      if (typeof raw === "string" && existsSync(raw)) ffmpegPath = raw;
+    } catch {
+      // 忽略未安装静态包场景
+    }
+  }
+  if (!ffprobePath) {
+    try {
+      const raw = require("ffprobe-static") as { path?: unknown } | undefined;
+      if (typeof raw?.path === "string" && existsSync(raw.path)) ffprobePath = raw.path;
+    } catch {
+      // 忽略未安装静态包场景
+    }
   }
   return { ffmpegPath, ffprobePath };
 }
 
 async function whichSystemBin(name: string): Promise<string | null> {
   const isWin = process.platform === "win32";
+  if (!isWin) {
+    for (const dir of ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]) {
+      const cand = join(dir, name);
+      if (existsSync(cand)) return cand;
+    }
+  }
   try {
     const { stdout } = await execFileAsync(isWin ? "where" : "which", [name], {
       timeout: 3000,
       windowsHide: true,
+      env: isWin
+        ? process.env
+        : {
+            ...process.env,
+            PATH: `${process.env.PATH ?? ""}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`,
+          },
     });
     const lines = stdout
       .split(/\r?\n/)

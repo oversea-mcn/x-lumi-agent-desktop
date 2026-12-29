@@ -39,6 +39,7 @@ export type MainViewKind =
   | "settings";
 
 interface WorkspaceSidebarProps {
+  isMac?: boolean;
   activeView: MainViewKind;
   onChangeView: (view: MainViewKind) => void;
   onToggleSidebar: () => void;
@@ -83,6 +84,7 @@ const NAV_ITEMS: { id: MainViewKind; label: string; icon: typeof SquarePen }[] =
  * 1:1 还原 x-lumi-agent/apps/web/src/components/layout/sidebar.tsx
  */
 export function WorkspaceSidebar({
+  isMac = false,
   activeView,
   onChangeView,
   onToggleSidebar,
@@ -132,7 +134,12 @@ export function WorkspaceSidebar({
   const initial = (displayName[0] ?? "L").toUpperCase();
 
   return (
-    <aside className="relative flex h-full w-[248px] shrink-0 select-none flex-col border-r border-sidebar-border bg-sidebar px-2.5 py-2.5">
+    <aside
+      className={`relative flex h-full w-[248px] shrink-0 select-none flex-col border-r border-sidebar-border bg-sidebar px-2.5 pb-2.5 ${
+        isMac ? "pt-9" : "pt-2.5"
+      }`}
+    >
+      {isMac && <div className="titlebar-drag absolute inset-x-0 top-0 h-9" />}
       {/* 顶栏：品牌空间切换 + 通知铃铛 + 收起按钮（对齐截图） */}
       <div className="titlebar-drag mb-2 flex items-center justify-between gap-1 px-1">
         <Popover open={wsMenuOpen} onOpenChange={setWsMenuOpen}>

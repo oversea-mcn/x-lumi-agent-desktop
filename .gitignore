@@ -3,6 +3,7 @@ dist/
 out/
 release/
 apps/desktop/resources/daemon/
+apps/desktop/resources/bin/
 .env
 .env.local
 *.db

@@ -275,6 +275,14 @@ export function App() {
                 );
               })}
             </div>
+
+            <p className="text-xs text-muted-foreground">
+              macOS 首次打开若提示「无法验证开发者」，可在访达中右键应用选择「打开」，或在终端执行{" "}
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                xattr -cr &quot;/Applications/Lumi Desktop.app&quot;
+              </code>
+              。
+            </p>
           </section>
         )}
 

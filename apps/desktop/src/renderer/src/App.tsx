@@ -909,6 +909,7 @@ export function App() {
 
   const platform = window.lumiDesktop?.platform ?? health?.platform ?? "win32";
   const isWin = platform === "win32";
+  const isMac = platform === "darwin";
 
   const activeSession = selectedSessionId ? (allSessionsMap.get(selectedSessionId) ?? null) : null;
   const skillPopupOpen = (slashQuery !== null || showSkillPalette) && filteredSkills.length > 0;
@@ -937,6 +938,7 @@ export function App() {
         {/* 左侧栏（1:1 还原 x-lumi-agent/apps/web/src/components/layout/sidebar.tsx） */}
         {leftOpen && (
           <WorkspaceSidebar
+            isMac={isMac}
             activeView={activeView}
             onChangeView={setActiveView}
             onToggleSidebar={() => setLeftOpen(false)}
@@ -1006,7 +1008,7 @@ export function App() {
             <div
               className={`titlebar-drag flex h-11 shrink-0 items-center gap-2 border-b border-border/60 bg-background px-3 ${
                 isWin ? "pr-[142px]" : ""
-              }`}
+              } ${isMac ? "pl-[76px]" : ""}`}
             >
               <button
                 type="button"
@@ -1177,7 +1179,7 @@ export function App() {
                 <header
                   className={`titlebar-drag flex h-12 shrink-0 items-center justify-between border-b border-border/60 bg-card px-5 ${
                     isWin && !rightOpen ? "pr-[148px]" : ""
-                  }`}
+                  } ${isMac && !leftOpen ? "pl-[78px]" : ""}`}
                 >
                   <div className="titlebar-no-drag flex min-w-0 items-center gap-2">
                     {!leftOpen && (

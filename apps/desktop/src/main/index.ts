@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   app,
@@ -25,6 +27,74 @@ let autoUpdaterManager: DesktopAutoUpdater | null = null;
 process.env.NO_PROXY = "localhost,127.0.0.1,::1";
 process.env.no_proxy = "localhost,127.0.0.1,::1";
 app.commandLine.appendSwitch("proxy-bypass-list", "localhost;127.0.0.1;[::1]");
+
+/**
+ * macOS 从 Finder / Spotlight 双击启动 `.app` 时不会继承 ~/.zshrc 的 PATH。
+ * 参考 Orca：启动时补齐登录 Shell 的 PATH 及 Homebrew / nvm / Volta / Claude / Codex 目录，
+ * 避免 Daemon 与外部 CLI 子进程报 `env: node: No such file or directory`。
+ */
+function hydrateMacLoginShellPath(): void {
+  if (process.platform !== "darwin") return;
+  const home = homedir();
+  const candidates: string[] = [];
+
+  try {
+    const userShell = process.env.SHELL?.trim() || "/bin/zsh";
+    const shellPath = execFileSync(userShell, ["-ilc", 'printf "%s" "$PATH"'], {
+      timeout: 2500,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (shellPath) {
+      candidates.push(...shellPath.split(":"));
+    }
+  } catch {
+    // 登录 Shell 探测超时或受限时走已知目录兜底
+  }
+
+  candidates.push(
+    ...(process.env.PATH ?? "").split(":"),
+    join(home, ".local", "bin"),
+    join(home, ".claude", "local", "bin"),
+    join(home, ".codex", "bin"),
+    join(home, ".gemini", "bin"),
+    join(home, ".volta", "bin"),
+    join(home, ".bun", "bin"),
+    join(home, ".npm-global", "bin"),
+    join(home, "Library", "pnpm"),
+    join(home, ".asdf", "shims"),
+    join(home, ".local", "share", "mise", "shims"),
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+  );
+
+  const nvmDir = join(home, ".nvm", "versions", "node");
+  if (existsSync(nvmDir)) {
+    try {
+      const versions = readdirSync(nvmDir).sort((a, b) =>
+        b.localeCompare(a, undefined, { numeric: true }),
+      );
+      for (const ver of versions) {
+        candidates.push(join(nvmDir, ver, "bin"));
+      }
+    } catch {
+      // 忽略目录权限问题
+    }
+  }
+
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const dir of candidates) {
+    const clean = dir.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    deduped.push(clean);
+  }
+  process.env.PATH = deduped.join(":");
+}
 
 function resolveAppIconPath(): string | undefined {
   const filename = process.platform === "win32" ? "icon.ico" : "icon.png";
@@ -333,7 +403,7 @@ function createMainWindow(): BrowserWindow {
     minHeight: 680,
     title: "Lumi Desktop",
     icon: resolveAppIconPath(),
-    backgroundColor: "#0d0f12",
+    backgroundColor: "#f7f7f7",
     titleBarStyle: isMac ? "hiddenInset" : isWin ? "hidden" : "default",
     trafficLightPosition: isMac ? { x: 14, y: 12 } : undefined,
     titleBarOverlay: isWin
@@ -360,6 +430,7 @@ function createMainWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
+  hydrateMacLoginShellPath();
   if (process.platform === "win32") {
     app.setAppUserModelId("com.solomcn.lumi.desktop");
   }
@@ -587,15 +658,19 @@ app.whenReady().then(() => {
   createMainWindow();
 
   app.on("activate", () => {
+    void hostManager?.ensureLocalDaemon();
     if (BrowserWindow.getAllWindows().length === 0) {
       createMainWindow();
     }
   });
 });
 
-app.on("window-all-closed", () => {
+app.on("before-quit", () => {
   autoUpdaterManager?.stop();
   hostManager?.shutdown();
+});
+
+app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
     app.quit();
   }

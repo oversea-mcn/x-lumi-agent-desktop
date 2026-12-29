@@ -376,7 +376,7 @@ export function RuntimeModelPopover({
                           if (engine !== activeEngine) {
                             onSelectEngine(engine);
                           }
-                          if (model.value !== "default") {
+                          if (model.value !== "default" || browsingState?.models.length) {
                             onSelectModel(engine, model.value);
                           }
                           setQuery("");

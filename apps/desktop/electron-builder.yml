@@ -1,5 +1,6 @@
 appId: com.solomcn.lumi.desktop
 productName: Lumi Desktop
+executableName: lumi-desktop
 copyright: Copyright © 2026 Lumi Contributors
 
 publish:
@@ -25,6 +26,10 @@ files:
 extraResources:
   - from: resources/daemon
     to: daemon
+    filter:
+      - "**/*"
+  - from: resources/bin
+    to: bin
     filter:
       - "**/*"
   - from: ../../resources/skills

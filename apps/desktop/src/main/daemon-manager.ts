@@ -203,15 +203,21 @@ export class DaemonHostManager {
     }
   }
 
-  private resolvePackagedDaemonBundle(): { bundlePath: string; skillsDir?: string } | null {
+  private resolvePackagedDaemonBundle(): {
+    bundlePath: string;
+    skillsDir?: string;
+    binDir?: string;
+  } | null {
     const candidates = [
       {
         bundlePath: join(process.resourcesPath, "daemon", "daemon.mjs"),
         skillsDir: join(process.resourcesPath, "skills"),
+        binDir: join(process.resourcesPath, "bin"),
       },
       {
         bundlePath: join(this.repoRootDir, "apps", "desktop", "resources", "daemon", "daemon.mjs"),
         skillsDir: join(this.repoRootDir, "resources", "skills"),
+        binDir: join(this.repoRootDir, "apps", "desktop", "resources", "bin"),
       },
     ];
     for (const c of candidates) {
@@ -219,6 +225,7 @@ export class DaemonHostManager {
         return {
           bundlePath: c.bundlePath,
           skillsDir: existsSync(c.skillsDir) ? c.skillsDir : undefined,
+          binDir: existsSync(c.binDir) ? c.binDir : undefined,
         };
       }
     }
@@ -257,6 +264,7 @@ export class DaemonHostManager {
       cwd = dirname(packaged.bundlePath);
       extraEnv.ELECTRON_RUN_AS_NODE = "1";
       if (packaged.skillsDir) extraEnv.LUMI_SKILLS_DIR = packaged.skillsDir;
+      if (packaged.binDir) extraEnv.LUMI_BIN_DIR = packaged.binDir;
     } else if (tsxCli && existsSync(daemonEntry)) {
       command = this.resolveLocalNode22();
       args = [tsxCli, daemonEntry];
@@ -267,6 +275,7 @@ export class DaemonHostManager {
       cwd = dirname(packaged.bundlePath);
       extraEnv.ELECTRON_RUN_AS_NODE = "1";
       if (packaged.skillsDir) extraEnv.LUMI_SKILLS_DIR = packaged.skillsDir;
+      if (packaged.binDir) extraEnv.LUMI_BIN_DIR = packaged.binDir;
     } else {
       return false;
     }

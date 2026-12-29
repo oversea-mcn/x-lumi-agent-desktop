@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { DetectedCliEngine, WslEnvironmentInfo } from "@lumi-desktop/engine-core";
 
@@ -15,6 +15,7 @@ interface CliCandidate {
   acpMode: "native" | "adapter";
   adapterPackage?: string;
   extraWinDirs?: (home: string, localAppData?: string) => string[];
+  extraPosixDirs?: (home: string) => string[];
 }
 
 const CLI_CANDIDATES: readonly CliCandidate[] = [
@@ -25,6 +26,11 @@ const CLI_CANDIDATES: readonly CliCandidate[] = [
     acpAdapterBinaries: ["claude-agent-acp"],
     acpMode: "adapter",
     adapterPackage: "@agentclientprotocol/claude-agent-acp",
+    extraWinDirs: (home) => [join(home, ".claude", "local")],
+    extraPosixDirs: (home) => [
+      join(home, ".claude", "local", "bin"),
+      join(home, ".claude", "local"),
+    ],
   },
   {
     kind: "acp-codex",
@@ -35,7 +41,9 @@ const CLI_CANDIDATES: readonly CliCandidate[] = [
     adapterPackage: "@agentclientprotocol/codex-acp",
     extraWinDirs: (home, localAppData) => [
       join(localAppData ?? join(home, "AppData", "Local"), "Programs", "OpenAI", "Codex", "bin"),
+      join(home, ".codex", "bin"),
     ],
+    extraPosixDirs: (home) => [join(home, ".codex", "bin")],
   },
   {
     kind: "acp-antigravity",
@@ -46,6 +54,7 @@ const CLI_CANDIDATES: readonly CliCandidate[] = [
       join(localAppData ?? join(home, "AppData", "Local"), "agy", "bin"),
       join(home, ".gemini", "bin"),
     ],
+    extraPosixDirs: (home) => [join(home, ".gemini", "bin")],
   },
   {
     kind: "acp-gemini",
@@ -54,6 +63,79 @@ const CLI_CANDIDATES: readonly CliCandidate[] = [
     acpMode: "native",
   },
 ];
+
+/** 收集 macOS/Linux 上常见的用户工具与 Node 版本管理器 bin 目录（解决 Finder GUI 启动缺少 ~/.zshrc PATH 问题）。 */
+export function collectPosixToolDirs(home = homedir()): string[] {
+  const dirs: string[] = [
+    join(home, ".local", "bin"),
+    join(home, ".claude", "local", "bin"),
+    join(home, ".codex", "bin"),
+    join(home, ".gemini", "bin"),
+    join(home, ".volta", "bin"),
+    join(home, ".bun", "bin"),
+    join(home, ".npm-global", "bin"),
+    join(home, ".local", "share", "pnpm"),
+    join(home, "Library", "pnpm"),
+    join(home, ".fnm", "current", "bin"),
+    join(home, ".asdf", "shims"),
+    join(home, ".local", "share", "mise", "shims"),
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+  ];
+
+  // 扫描 nvm 安装的 Node 版本目录（优先最新版本）
+  const nvmDir = join(home, ".nvm", "versions", "node");
+  if (existsSync(nvmDir)) {
+    try {
+      const versions = readdirSync(nvmDir).sort((a, b) =>
+        b.localeCompare(a, undefined, { numeric: true }),
+      );
+      for (const ver of versions) {
+        dirs.push(join(nvmDir, ver, "bin"));
+      }
+    } catch {
+      // 忽略目录读取权限错误
+    }
+  }
+
+  return dirs.filter((d) => existsSync(d));
+}
+
+/** 构造包含常用开发工具与二进制所在目录的去重 PATH，避免 macOS GUI 启动找不到 node。 */
+export function buildEnrichedCliPath(
+  existingPath: string | undefined,
+  binaryPath?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const sep = platform === "win32" ? ";" : delimiter;
+  const parts: string[] = [];
+  const seen = new Set<string>();
+
+  const pushDir = (dir: string | undefined) => {
+    const trimmed = dir?.trim();
+    if (!trimmed) return;
+    const key = platform === "win32" ? trimmed.toLowerCase() : trimmed;
+    if (seen.has(key)) return;
+    seen.add(key);
+    parts.push(trimmed);
+  };
+
+  if (binaryPath) {
+    pushDir(dirname(binaryPath));
+  }
+  for (const item of (existingPath ?? "").split(sep)) {
+    pushDir(item);
+  }
+  if (platform !== "win32") {
+    for (const dir of collectPosixToolDirs()) {
+      pushDir(dir);
+    }
+    pushDir("/usr/bin");
+    pushDir("/bin");
+  }
+  return parts.join(sep);
+}
 
 /** 将 Windows 路径（盘符或 \\wsl.localhost\...）转为 WSL Linux 路径。 */
 export function windowsPathToWsl(winPath: string): string {
@@ -139,15 +221,7 @@ function getLocalFallbackDirs(candidate: CliCandidate): string[] {
       join(home, "AppData", "Roaming", "npm"),
     ];
   }
-  return [
-    join(home, ".local", "bin"),
-    join(home, ".gemini", "bin"),
-    join(home, ".volta", "bin"),
-    join(home, ".npm-global", "bin"),
-    join(home, ".local", "share", "pnpm"),
-    "/usr/local/bin",
-    "/opt/homebrew/bin",
-  ];
+  return [...(candidate.extraPosixDirs?.(home) ?? []), ...collectPosixToolDirs(home)];
 }
 
 async function resolveLocalBinary(binary: string, extraDirs: string[]): Promise<string | null> {
@@ -163,11 +237,15 @@ async function resolveLocalBinary(binary: string, extraDirs: string[]): Promise<
     }
   }
 
-  // 2. 回退到系统 where / which
+  // 2. 回退到系统 where / which（注入补全后的 PATH）
   try {
     const { stdout } = await execFileAsync(isWin ? "where" : "which", [binary], {
       timeout: 3000,
       windowsHide: true,
+      env: {
+        ...process.env,
+        PATH: buildEnrichedCliPath(process.env.PATH),
+      },
     });
     const lines = stdout
       .split(/\r?\n/)

@@ -2,37 +2,101 @@ import { type ChildProcess, spawn } from "node:child_process";
 import type { EngineRunRequest, EngineRunResult, LumiAgentEngine } from "@lumi-desktop/engine-core";
 import type { EngineKind, RuntimeOptionChoice, SessionRuntimeState } from "@lumi-desktop/shared";
 import { AcpJsonRpcPeer } from "./acp-peer.ts";
-import { detectInstalledCliEngines } from "./detect.ts";
+import { buildEnrichedCliPath, detectInstalledCliEngines } from "./detect.ts";
 
-/** 清理不该透传给外部 CLI 子进程的敏感环境变量，并按 Orca 经验禁掉 agy Windows 自动更新弹窗。 */
-function buildCleanCliEnv(): NodeJS.ProcessEnv {
+/** 清理不该透传给外部 CLI 子进程的敏感环境变量，并补全 PATH 避免 macOS GUI 启动找不到 node。 */
+function buildCleanCliEnv(binaryPath?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
     if (/^(LUMI_.*(KEY|TOKEN|SECRET|COOKIE)|OPENROUTER_API_KEY|LUMIPATH_API_TOKEN)$/i.test(key)) {
       delete env[key];
     }
   }
+  env.PATH = buildEnrichedCliPath(env.PATH, binaryPath);
   // 参考 Orca `antigravity-acp-launch-spec.ts`：禁止 agy 后台自动更新抢焦点/中途替换二进制
   env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
   return env;
 }
 
-/**
- * 解析 Claude Code `--output-format stream-json --verbose` 单行事件。
- */
-export function parseClaudeStreamLine(line: string): {
+const CLAUDE_NATIVE_MODELS: RuntimeOptionChoice[] = [
+  { value: "default", name: "Claude Code（默认）" },
+  { value: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+  { value: "claude-opus-4-6", name: "Claude Opus 4.6" },
+  { value: "claude-haiku-4-5", name: "Claude Haiku 4.5" },
+];
+
+const CLAUDE_NATIVE_EFFORTS: RuntimeOptionChoice[] = [
+  { value: "low", name: "Low" },
+  { value: "medium", name: "Med" },
+  { value: "high", name: "High" },
+  { value: "max", name: "Max" },
+];
+
+const CODEX_NATIVE_MODELS: RuntimeOptionChoice[] = [
+  { value: "default", name: "Codex（默认）" },
+  { value: "gpt-5.4", name: "GPT-5.4" },
+  { value: "gpt-5.4-mini", name: "GPT-5.4 Mini" },
+  { value: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
+  { value: "o3", name: "o3" },
+];
+
+const CODEX_NATIVE_EFFORTS: RuntimeOptionChoice[] = [
+  { value: "low", name: "Low" },
+  { value: "medium", name: "Med" },
+  { value: "high", name: "High" },
+  { value: "xhigh", name: "Extra" },
+];
+
+export interface ParsedNativeStreamEvent {
   textDelta?: string;
+  thinkingDelta?: string;
+  /** true 表示该文本为流式增量（partial）；false 表示完整 assistant 块（用于未收到 partial 时兜底）。 */
+  isPartial?: boolean;
+  toolCallId?: string;
   toolName?: string;
+  toolStatus?: "start" | "end";
+  toolError?: boolean;
+  toolSummary?: string;
   resultText?: string;
   sessionId?: string;
-} | null {
+  usageUsed?: number;
+  usageWindow?: number;
+  errorMessage?: string;
+}
+
+/**
+ * 解析 Claude Code `--output-format stream-json --verbose --include-partial-messages` 单行事件。
+ */
+export function parseClaudeStreamLine(line: string): ParsedNativeStreamEvent | null {
   try {
     const obj = JSON.parse(line) as Record<string, unknown>;
     const sessionId = typeof obj.session_id === "string" ? obj.session_id : undefined;
+
+    // 1. 真正的逐字流式增量（--include-partial-messages）
+    if (obj.type === "stream_event" && typeof obj.event === "object" && obj.event !== null) {
+      const ev = obj.event as Record<string, unknown>;
+      if (ev.type === "content_block_delta" && typeof ev.delta === "object" && ev.delta !== null) {
+        const delta = ev.delta as Record<string, unknown>;
+        if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) {
+          return { textDelta: delta.text, isPartial: true, sessionId };
+        }
+        if (
+          delta.type === "thinking_delta" &&
+          typeof delta.thinking === "string" &&
+          delta.thinking
+        ) {
+          return { thinkingDelta: delta.thinking, isPartial: true, sessionId };
+        }
+      }
+      return sessionId ? { sessionId } : null;
+    }
+
+    // 2. 完整 assistant 消息（工具调用 + 未启用 partial 时的兜底文本）
     if (obj.type === "assistant" && typeof obj.message === "object" && obj.message !== null) {
       const content = (obj.message as { content?: unknown }).content;
       if (Array.isArray(content)) {
         let text = "";
+        let toolCallId: string | undefined;
         let toolName: string | undefined;
         for (const block of content) {
           if (typeof block !== "object" || block === null) continue;
@@ -41,20 +105,240 @@ export function parseClaudeStreamLine(line: string): {
             text += b.text;
           } else if (b.type === "tool_use" && typeof b.name === "string") {
             toolName = b.name;
+            toolCallId = typeof b.id === "string" ? b.id : undefined;
           }
         }
-        if (text || toolName || sessionId) {
-          return { textDelta: text || undefined, toolName, sessionId };
+        if (toolName) {
+          return {
+            textDelta: text || undefined,
+            isPartial: false,
+            toolCallId,
+            toolName,
+            toolStatus: "start",
+            sessionId,
+          };
+        }
+        if (text || sessionId) {
+          return { textDelta: text || undefined, isPartial: false, sessionId };
         }
       }
     }
-    if (obj.type === "result" && typeof obj.result === "string") {
-      return { resultText: obj.result, sessionId };
+
+    // 3. 工具结果回传（标记工具结束）
+    if (obj.type === "user" && typeof obj.message === "object" && obj.message !== null) {
+      const content = (obj.message as { content?: unknown }).content;
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (typeof block !== "object" || block === null) continue;
+          const b = block as Record<string, unknown>;
+          if (b.type === "tool_result") {
+            const toolCallId = typeof b.tool_use_id === "string" ? b.tool_use_id : undefined;
+            const isError = b.is_error === true;
+            return {
+              toolCallId,
+              toolStatus: "end",
+              toolError: isError,
+              toolSummary: isError ? "工具执行失败" : "已完成",
+              sessionId,
+            };
+          }
+        }
+      }
     }
+
+    // 4. 终态结果与上下文占用统计
+    if (obj.type === "result") {
+      const resultText = typeof obj.result === "string" ? obj.result : undefined;
+      const isError = obj.is_error === true;
+      let usageUsed: number | undefined;
+      let usageWindow: number | undefined;
+
+      const usage = obj.usage as Record<string, unknown> | undefined;
+      if (usage && typeof usage === "object") {
+        const input = typeof usage.input_tokens === "number" ? usage.input_tokens : 0;
+        const cacheRead =
+          typeof usage.cache_read_input_tokens === "number" ? usage.cache_read_input_tokens : 0;
+        const cacheCreate =
+          typeof usage.cache_creation_input_tokens === "number"
+            ? usage.cache_creation_input_tokens
+            : 0;
+        const total = input + cacheRead + cacheCreate;
+        if (total > 0) usageUsed = total;
+      }
+
+      const modelUsage = obj.modelUsage as Record<string, Record<string, unknown>> | undefined;
+      if (modelUsage && typeof modelUsage === "object") {
+        const first = Object.values(modelUsage)[0];
+        if (first && typeof first.contextWindow === "number" && first.contextWindow > 0) {
+          usageWindow = first.contextWindow;
+        }
+      }
+      if (usageUsed !== undefined && usageWindow === undefined) {
+        usageWindow = 200_000;
+      }
+
+      return {
+        resultText,
+        sessionId,
+        usageUsed,
+        usageWindow,
+        errorMessage: isError ? (resultText ?? "Claude Code 执行失败") : undefined,
+      };
+    }
+
     return sessionId ? { sessionId } : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * 解析 Codex `exec --json` / `exec resume --json` 单行 JSONL 事件（对齐 Orca Codex 事件协议）。
+ */
+export function parseCodexStreamLine(line: string): ParsedNativeStreamEvent | null {
+  try {
+    const obj = JSON.parse(line) as Record<string, unknown>;
+    const type = typeof obj.type === "string" ? obj.type : "";
+
+    if (type === "thread.started" && typeof obj.thread_id === "string" && obj.thread_id) {
+      return { sessionId: obj.thread_id };
+    }
+
+    if (type === "item.started" && typeof obj.item === "object" && obj.item !== null) {
+      const item = obj.item as Record<string, unknown>;
+      const itemType = typeof item.type === "string" ? item.type : "";
+      const itemId = typeof item.id === "string" ? item.id : undefined;
+      if (
+        itemType === "command_execution" ||
+        itemType === "mcp_tool_call" ||
+        itemType === "file_change" ||
+        itemType === "web_search"
+      ) {
+        const label =
+          itemType === "command_execution" && typeof item.command === "string"
+            ? item.command.slice(0, 80)
+            : itemType === "mcp_tool_call" && typeof item.tool === "string"
+              ? item.tool
+              : itemType;
+        return { toolCallId: itemId, toolName: label, toolStatus: "start" };
+      }
+      return null;
+    }
+
+    if (type === "item.completed" && typeof obj.item === "object" && obj.item !== null) {
+      const item = obj.item as Record<string, unknown>;
+      const itemType = typeof item.type === "string" ? item.type : "";
+      const itemId = typeof item.id === "string" ? item.id : undefined;
+      if (itemType === "agent_message" && typeof item.text === "string" && item.text) {
+        return { textDelta: item.text, isPartial: true };
+      }
+      if (itemType === "reasoning" && typeof item.text === "string" && item.text) {
+        return { thinkingDelta: item.text, isPartial: true };
+      }
+      if (
+        itemType === "command_execution" ||
+        itemType === "mcp_tool_call" ||
+        itemType === "file_change" ||
+        itemType === "web_search"
+      ) {
+        const exitCode = typeof item.exit_code === "number" ? item.exit_code : 0;
+        const failed = item.status === "failed" || exitCode !== 0;
+        const label =
+          itemType === "command_execution" && typeof item.command === "string"
+            ? item.command.slice(0, 80)
+            : itemType === "mcp_tool_call" && typeof item.tool === "string"
+              ? item.tool
+              : itemType;
+        return {
+          toolCallId: itemId,
+          toolName: label,
+          toolStatus: "end",
+          toolError: failed,
+          toolSummary: failed ? `退出码 ${exitCode}` : "已完成",
+        };
+      }
+      return null;
+    }
+
+    if (type === "turn.completed" && typeof obj.usage === "object" && obj.usage !== null) {
+      const u = obj.usage as Record<string, unknown>;
+      const input = typeof u.input_tokens === "number" ? u.input_tokens : 0;
+      const output = typeof u.output_tokens === "number" ? u.output_tokens : 0;
+      const total = input + output;
+      if (total > 0) {
+        return { usageUsed: total, usageWindow: 258_000 };
+      }
+      return null;
+    }
+
+    if (type === "turn.failed" || type === "error") {
+      const errObj = obj.error as { message?: unknown } | undefined;
+      const msg =
+        (typeof errObj?.message === "string" && errObj.message) ||
+        (typeof obj.message === "string" && obj.message) ||
+        "Codex 执行失败";
+      return { errorMessage: msg };
+    }
+
+    // 兼容老版 Codex delta 格式
+    if (typeof obj.delta === "string" && obj.delta) {
+      return { textDelta: obj.delta, isPartial: true };
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** 构造原生 Claude Code / Codex CLI 参数（统一通过 stdin 传 prompt，避开 Windows 命令行长度限制）。 */
+export function buildNativeCliArgs(options: {
+  kind: Exclude<EngineKind, "pi">;
+  externalSessionId?: string;
+  model?: string | null;
+  effort?: string | null;
+  promptForPositionalFallback?: string;
+}): { args: string[]; useStdin: boolean; isJsonLines: boolean } {
+  const model = options.model && options.model !== "default" ? options.model : null;
+  const effort = options.effort?.trim() || null;
+
+  if (options.kind === "acp-claude") {
+    const args = [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--include-partial-messages",
+      "--permission-mode",
+      "bypassPermissions",
+    ];
+    if (model) args.push("--model", model);
+    if (effort) args.push("--effort", effort);
+    if (options.externalSessionId) {
+      args.push("--resume", options.externalSessionId);
+    }
+    return { args, useStdin: true, isJsonLines: true };
+  }
+
+  if (options.kind === "acp-codex") {
+    const args = options.externalSessionId
+      ? ["exec", "resume", "--json", "--skip-git-repo-check", "--full-auto"]
+      : ["exec", "--json", "--skip-git-repo-check", "--full-auto"];
+    if (model) args.push("-m", model);
+    if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
+    if (options.externalSessionId) {
+      args.push(options.externalSessionId, "-");
+    } else {
+      args.push("-");
+    }
+    return { args, useStdin: true, isJsonLines: true };
+  }
+
+  return {
+    args: ["-p", options.promptForPositionalFallback ?? ""],
+    useStdin: false,
+    isJsonLines: false,
+  };
 }
 
 const NEON_REPORTED_WINDOW = 1_048_576;
@@ -211,11 +495,20 @@ interface LiveAcpSession {
   onUpdate: ((params: unknown) => void) | null;
 }
 
+interface NativeSessionState {
+  externalSessionId?: string;
+  currentModel: string | null;
+  currentEffort: string | null;
+  contextUsedTokens: number;
+  contextWindowTokens: number;
+}
+
 /**
  * Orca 同款外挂运行时引擎：
  * 1. 对支持标准 ACP 协议的代理（`agy acp`、`gemini --experimental-acp`、`claude-agent-acp`、`codex-acp`），
  *    维护按 Lumi `sessionId` 复用的**长驻 ACP JSON-RPC 2.0 进程**（多轮秒回、原生上下文记忆、`session/cancel` 中断）。
- * 2. 对尚未安装 ACP 适配器的 `claude` / `codex`，使用原生流式输出并透传 `--resume` 会话 ID。
+ * 2. 对原生安装的 `claude` / `codex` CLI，支持 stdin 传参、逐字流式输出、多轮会话续聊（`--resume` / `exec resume`）、
+ *    非交互权限放行（`--permission-mode bypassPermissions` / `--full-auto --skip-git-repo-check`）、模型与 Effort 切换及上下文统计。
  * 3. 在 WSL 模式下由 WSL 内部原生 Daemon 直接运行本类，不再做脆弱的 Windows 跨界命令行拼接。
  */
 export class AcpCliEngine implements LumiAgentEngine {
@@ -223,10 +516,54 @@ export class AcpCliEngine implements LumiAgentEngine {
   private readonly liveSessions = new Map<string, LiveAcpSession>();
   private readonly activeFallbackProcs = new Map<string, ChildProcess>();
   private readonly activeAcpTurns = new Map<string, LiveAcpSession>();
-  private readonly claudeExternalSessions = new Map<string, string>();
+  private readonly nativeSessions = new Map<string, NativeSessionState>();
 
   constructor(kind: Exclude<EngineKind, "pi">) {
     this.kind = kind;
+  }
+
+  private getOrInitNativeState(sessionId: string): NativeSessionState {
+    const existing = this.nativeSessions.get(sessionId);
+    if (existing) return existing;
+    const created: NativeSessionState = {
+      currentModel: "default",
+      currentEffort: this.kind === "acp-claude" || this.kind === "acp-codex" ? "high" : null,
+      contextUsedTokens: 0,
+      contextWindowTokens: 0,
+    };
+    this.nativeSessions.set(sessionId, created);
+    return created;
+  }
+
+  private toNativeRuntimeState(sessionId: string): SessionRuntimeState {
+    const st = this.getOrInitNativeState(sessionId);
+    const models =
+      this.kind === "acp-claude"
+        ? CLAUDE_NATIVE_MODELS
+        : this.kind === "acp-codex"
+          ? CODEX_NATIVE_MODELS
+          : [];
+    const efforts =
+      this.kind === "acp-claude"
+        ? CLAUDE_NATIVE_EFFORTS
+        : this.kind === "acp-codex"
+          ? CODEX_NATIVE_EFFORTS
+          : [];
+    const percent =
+      st.contextWindowTokens > 0
+        ? Math.min(100, Math.round((st.contextUsedTokens / st.contextWindowTokens) * 100))
+        : 0;
+    return {
+      engineKind: this.kind,
+      supportsSteer: false,
+      currentModel: st.currentModel,
+      models,
+      currentEffort: st.currentEffort,
+      efforts,
+      contextUsedTokens: st.contextUsedTokens,
+      contextWindowTokens: st.contextWindowTokens,
+      contextPercent: percent,
+    };
   }
 
   private getAcpSpawnSpec(binaryPath: string): { command: string; args: string[] } | null {
@@ -261,7 +598,7 @@ export class AcpCliEngine implements LumiAgentEngine {
       stdio: ["pipe", "pipe", "pipe"],
       shell: isWinCmd,
       windowsHide: true,
-      env: buildCleanCliEnv(),
+      env: buildCleanCliEnv(spec.command),
     });
 
     if (!proc.stdout || !proc.stdin) {
@@ -414,7 +751,7 @@ export class AcpCliEngine implements LumiAgentEngine {
     }
     const spec = this.getAcpSpawnSpec(info.resolvedPath);
     if (!spec) {
-      return this.toRuntimeState(undefined);
+      return this.toNativeRuntimeState(sessionId);
     }
     const live = await this.getOrCreateAcpSession(sessionId, workspaceDir, spec);
     return this.toRuntimeState(live);
@@ -432,7 +769,10 @@ export class AcpCliEngine implements LumiAgentEngine {
     }
     const spec = this.getAcpSpawnSpec(info.resolvedPath);
     if (!spec) {
-      throw new Error("当前运行时不支持动态切换模型配置");
+      const nativeState = this.getOrInitNativeState(sessionId);
+      if (patch.model !== undefined) nativeState.currentModel = patch.model;
+      if (patch.effort !== undefined) nativeState.currentEffort = patch.effort;
+      return this.toNativeRuntimeState(sessionId);
     }
     const live = await this.getOrCreateAcpSession(sessionId, workspaceDir, spec);
 
@@ -630,81 +970,107 @@ export class AcpCliEngine implements LumiAgentEngine {
       at: Date.now(),
     });
 
-    const prevClaudeSid = this.claudeExternalSessions.get(request.sessionId);
-    const promptText =
-      this.kind === "acp-claude" && prevClaudeSid
-        ? request.prompt
-        : `${request.systemPrompt}\n\n---\n用户需求：\n${request.prompt}`;
+    const nativeState = this.getOrInitNativeState(request.sessionId);
+    const hasPrevSession = Boolean(nativeState.externalSessionId);
+    const promptText = hasPrevSession
+      ? request.prompt
+      : `${request.systemPrompt}\n\n---\n用户需求：\n${request.prompt}`;
 
-    let args: string[];
-    let isJsonLines = false;
-    if (this.kind === "acp-claude") {
-      args = [
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        ...(prevClaudeSid ? ["--resume", prevClaudeSid] : []),
-        promptText,
-      ];
-      isJsonLines = true;
-    } else if (this.kind === "acp-codex") {
-      args = ["exec", "--json", promptText];
-      isJsonLines = true;
-    } else {
-      args = ["-p", promptText];
-    }
+    const { args, useStdin, isJsonLines } = buildNativeCliArgs({
+      kind: this.kind,
+      externalSessionId: nativeState.externalSessionId,
+      model: nativeState.currentModel,
+      effort: nativeState.currentEffort,
+      promptForPositionalFallback: promptText,
+    });
 
     const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(resolvedBinaryPath);
     return await new Promise<EngineRunResult>((resolvePromise) => {
       const proc = spawn(resolvedBinaryPath, args, {
         cwd: request.workspaceDir,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [useStdin ? "pipe" : "ignore", "pipe", "pipe"],
         shell: isWinCmd,
         windowsHide: true,
-        env: buildCleanCliEnv(),
+        env: buildCleanCliEnv(resolvedBinaryPath),
       });
       this.activeFallbackProcs.set(request.runId, proc);
 
+      if (useStdin && proc.stdin) {
+        proc.stdin.on("error", () => undefined);
+        proc.stdin.write(promptText);
+        proc.stdin.end();
+      }
+
       let output = "";
+      let receivedPartialText = false;
       let errBuf = "";
+      let parsedError: string | undefined;
       let lineBuf = "";
       let toolSeq = 0;
+      const openTools = new Map<string, string>();
 
       const onAbort = () => proc.kill("SIGTERM");
       request.abortSignal.addEventListener("abort", onAbort, { once: true });
 
-      const handleJsonLine = (rawLine: string) => {
-        const trimmed = rawLine.trim();
-        if (!trimmed) return;
-        if (this.kind === "acp-claude") {
-          const parsed = parseClaudeStreamLine(trimmed);
-          if (!parsed) return;
-          if (parsed.sessionId) {
-            this.claudeExternalSessions.set(request.sessionId, parsed.sessionId);
-          }
-          if (parsed.toolName) {
-            toolSeq += 1;
-            const callId = `cli_tc_${toolSeq}`;
-            request.onEvent({
-              type: "tool_start",
-              runId: request.runId,
-              toolCallId: callId,
-              toolName: parsed.toolName,
-              args: {},
-              at: Date.now(),
-            });
-            request.onEvent({
-              type: "tool_end",
-              runId: request.runId,
-              toolCallId: callId,
-              toolName: parsed.toolName,
-              isError: false,
-              summary: "已由 Claude Code 执行",
-              at: Date.now(),
-            });
-          }
-          if (parsed.textDelta) {
+      const emitParsed = (parsed: ParsedNativeStreamEvent | null) => {
+        if (!parsed) return;
+        if (parsed.sessionId) {
+          nativeState.externalSessionId = parsed.sessionId;
+        }
+        if (parsed.errorMessage) {
+          parsedError = parsed.errorMessage;
+        }
+        if (parsed.usageUsed !== undefined && parsed.usageWindow !== undefined) {
+          nativeState.contextUsedTokens = parsed.usageUsed;
+          nativeState.contextWindowTokens = parsed.usageWindow;
+          const st = this.toNativeRuntimeState(request.sessionId);
+          request.onEvent({
+            type: "usage_update",
+            runId: request.runId,
+            usedTokens: st.contextUsedTokens,
+            windowTokens: st.contextWindowTokens,
+            percent: st.contextPercent,
+            at: Date.now(),
+          });
+        }
+        if (parsed.thinkingDelta) {
+          request.onEvent({
+            type: "thinking_delta",
+            runId: request.runId,
+            delta: parsed.thinkingDelta,
+            at: Date.now(),
+          });
+        }
+        if (parsed.toolStatus === "start") {
+          toolSeq += 1;
+          const callId = parsed.toolCallId ?? `cli_tc_${toolSeq}`;
+          const name = parsed.toolName ?? "tool";
+          openTools.set(callId, name);
+          request.onEvent({
+            type: "tool_start",
+            runId: request.runId,
+            toolCallId: callId,
+            toolName: name,
+            args: {},
+            at: Date.now(),
+          });
+        } else if (parsed.toolStatus === "end") {
+          const callId = parsed.toolCallId ?? `cli_tc_${toolSeq}`;
+          const name = parsed.toolName ?? openTools.get(callId) ?? "tool";
+          openTools.delete(callId);
+          request.onEvent({
+            type: "tool_end",
+            runId: request.runId,
+            toolCallId: callId,
+            toolName: name,
+            isError: Boolean(parsed.toolError),
+            summary: parsed.toolSummary ?? "已完成",
+            at: Date.now(),
+          });
+        }
+        if (parsed.textDelta) {
+          if (parsed.isPartial) {
+            receivedPartialText = true;
             output += parsed.textDelta;
             request.onEvent({
               type: "text_delta",
@@ -712,37 +1078,35 @@ export class AcpCliEngine implements LumiAgentEngine {
               delta: parsed.textDelta,
               at: Date.now(),
             });
-          } else if (parsed.resultText && !output) {
-            output = parsed.resultText;
+          } else if (!receivedPartialText) {
+            output += parsed.textDelta;
             request.onEvent({
               type: "text_delta",
               runId: request.runId,
-              delta: parsed.resultText,
+              delta: parsed.textDelta,
               at: Date.now(),
             });
           }
+        } else if (parsed.resultText && !output && !parsed.errorMessage) {
+          output = parsed.resultText;
+          request.onEvent({
+            type: "text_delta",
+            runId: request.runId,
+            delta: parsed.resultText,
+            at: Date.now(),
+          });
+        }
+      };
+
+      const handleJsonLine = (rawLine: string) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) return;
+        if (this.kind === "acp-claude") {
+          emitParsed(parseClaudeStreamLine(trimmed));
           return;
         }
-
-        // Codex exec --json
-        try {
-          const obj = JSON.parse(trimmed) as {
-            item?: { type?: string; text?: string };
-            delta?: string;
-          };
-          const text =
-            obj.delta ?? (obj.item?.type === "agent_message" ? obj.item.text : undefined);
-          if (text) {
-            output += text;
-            request.onEvent({
-              type: "text_delta",
-              runId: request.runId,
-              delta: text,
-              at: Date.now(),
-            });
-          }
-        } catch {
-          // 忽略非 JSON 行
+        if (this.kind === "acp-codex") {
+          emitParsed(parseCodexStreamLine(trimmed));
         }
       };
 
@@ -783,18 +1147,28 @@ export class AcpCliEngine implements LumiAgentEngine {
         request.abortSignal.removeEventListener("abort", onAbort);
         this.activeFallbackProcs.delete(request.runId);
         if (request.abortSignal.aborted) {
-          resolvePromise({ assistantText: output, status: "cancelled" });
-          return;
-        }
-        if (code !== 0 && !output.trim()) {
           resolvePromise({
             assistantText: output,
-            status: "failed",
-            errorMessage: errBuf.trim() || `${binaryName} 运行失败（退出码 ${code}）`,
+            status: "cancelled",
+            externalSessionId: nativeState.externalSessionId,
           });
           return;
         }
-        resolvePromise({ assistantText: output, status: "completed" });
+        if (parsedError || (code !== 0 && !output.trim())) {
+          resolvePromise({
+            assistantText: output,
+            status: "failed",
+            errorMessage:
+              parsedError || errBuf.trim() || `${binaryName} 运行失败（退出码 ${code}）`,
+            externalSessionId: nativeState.externalSessionId,
+          });
+          return;
+        }
+        resolvePromise({
+          assistantText: output,
+          status: "completed",
+          externalSessionId: nativeState.externalSessionId,
+        });
       });
     });
   }
