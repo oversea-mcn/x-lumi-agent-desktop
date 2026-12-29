@@ -51,6 +51,7 @@ export class RunManager {
     private readonly engines: Map<EngineKind, LumiAgentEngine>,
     private readonly secrets: InMemorySecretStore,
     private readonly lumiCloud?: LumiCloudAccountStore,
+    private readonly mcpOptions?: { daemonSelfUrl: string; mcpAuthToken: string },
   ) {}
 
   subscribe(runId: string, listener: RunEventListener): () => void {
@@ -205,6 +206,12 @@ export class RunManager {
           wslDistro: input.wslDistro,
           systemPrompt: `${DEFAULT_SYSTEM_PROMPT}\n\n当前品牌空间：${workspace.name}${workspace.brandTag ? `（${workspace.brandTag}）` : ""}\n本机素材目录：${workspace.rootDir}\n内置运营技能清单：${availableSkillsLine}${cloudContextSection}${skillInjectSection}`,
           secrets: this.secrets,
+          mcp: this.mcpOptions
+            ? {
+                url: `${this.mcpOptions.daemonSelfUrl}/mcp/lumi/${encodeURIComponent(workspace.id)}?sessionId=${encodeURIComponent(session.id)}`,
+                authToken: this.mcpOptions.mcpAuthToken,
+              }
+            : undefined,
           knowledge: {
             search: (query) => {
               const q = query.trim().toLowerCase();

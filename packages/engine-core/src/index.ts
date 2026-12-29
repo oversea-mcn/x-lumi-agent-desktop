@@ -66,6 +66,11 @@ export interface EngineRunRequest {
   approvals: ApprovalProposalHandler;
   knowledge?: KnowledgeToolBridge;
   tasks?: TaskToolBridge;
+  /** 本地 Daemon 暴露的 Streamable HTTP Lumi MCP 地址（供 Antigravity / Claude Code / Codex / Gemini 挂载）。 */
+  mcp?: {
+    url: string;
+    authToken: string;
+  };
   abortSignal: AbortSignal;
   onEvent: (event: LumiRunEvent) => void;
 }

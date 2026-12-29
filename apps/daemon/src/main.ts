@@ -22,7 +22,10 @@ const dbPath = process.env.LUMI_DB_PATH ?? join(defaultDataDir, "lumi.db");
 
 const dbHandle = openDatabase(dbPath);
 const recovered = markInterruptedExecutionsFailed(dbHandle.sqlite);
-const { app, taskScheduler } = createDaemonApp({ sqlite: dbHandle.sqlite });
+const { app, taskScheduler } = createDaemonApp({
+  sqlite: dbHandle.sqlite,
+  daemonSelfUrl: `http://127.0.0.1:${port}`,
+});
 taskScheduler.start(15_000);
 
 const server = serve({

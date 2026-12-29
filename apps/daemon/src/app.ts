@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { extname, join } from "node:path";
@@ -72,6 +73,7 @@ import {
   type LocalTaskSchedule,
 } from "./local-schedule.ts";
 import { LumiCloudAccountStore } from "./lumi-cloud.ts";
+import { handleLumiMcpRpc } from "./mcp-server.ts";
 import { RunManager } from "./run-manager.ts";
 import { InMemorySecretStore } from "./secrets.ts";
 import {
@@ -88,6 +90,9 @@ export interface DaemonAppOptions {
   secrets?: InMemorySecretStore;
   piEngine?: LumiAgentEngine;
   approvalExecutor?: ApprovalExecutor;
+  lumiCloud?: LumiCloudAccountStore;
+  daemonSelfUrl?: string;
+  mcpAuthToken?: string;
 }
 
 const createWorkspaceBodySchema = z.object({
@@ -168,7 +173,13 @@ export function createDaemonApp(options: DaemonAppOptions) {
   const lumipathClient = new LumiPathClient({
     getToken: () => secrets.getLumipathToken() ?? process.env.LUMIPATH_API_TOKEN,
   });
-  const lumiCloud = new LumiCloudAccountStore();
+  const lumiCloud = options.lumiCloud ?? new LumiCloudAccountStore();
+  const daemonPort = Number.parseInt(process.env.LUMI_DAEMON_PORT ?? "18700", 10);
+  const daemonSelfUrl = (options.daemonSelfUrl ?? `http://127.0.0.1:${daemonPort}`).replace(
+    /\/$/,
+    "",
+  );
+  const mcpAuthToken = options.mcpAuthToken ?? randomBytes(24).toString("hex");
 
   const engines = new Map<EngineKind, LumiAgentEngine>([
     ["pi", options.piEngine ?? new PiLumiEngine()],
@@ -178,7 +189,10 @@ export function createDaemonApp(options: DaemonAppOptions) {
     ["acp-gemini", new AcpCliEngine("acp-gemini")],
   ]);
 
-  const runManager = new RunManager(sqlite, engines, secrets, lumiCloud);
+  const runManager = new RunManager(sqlite, engines, secrets, lumiCloud, {
+    daemonSelfUrl,
+    mcpAuthToken,
+  });
   const taskScheduler = new LocalTaskScheduler(sqlite, runManager);
 
   const app = new Hono();
@@ -197,9 +211,61 @@ export function createDaemonApp(options: DaemonAppOptions) {
         return "";
       },
       allowMethods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-      allowHeaders: ["content-type", "last-event-id", "range"],
+      allowHeaders: [
+        "content-type",
+        "last-event-id",
+        "range",
+        "x-lumi-mcp-token",
+        "mcp-session-id",
+      ],
     }),
   );
+
+  // 本地 Streamable HTTP Lumi MCP 服务端（供 Antigravity / Claude Code / Codex / Gemini 挂载）
+  const verifyMcpToken = (headerVal: string | undefined): boolean => {
+    if (!headerVal) return false;
+    const a = Buffer.from(headerVal);
+    const b = Buffer.from(mcpAuthToken);
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
+
+  app.post("/mcp/lumi/:workspaceId", async (c) => {
+    if (!verifyMcpToken(c.req.header("x-lumi-mcp-token"))) {
+      return c.json({ error: "Unauthorized MCP request" }, 401);
+    }
+    const workspaceId = c.req.param("workspaceId");
+    const sessionId = c.req.query("sessionId") || undefined;
+    const payload = await c.req.json().catch(() => null);
+    if (Array.isArray(payload)) {
+      const results = await Promise.all(
+        payload.map((msg) =>
+          handleLumiMcpRpc({ sqlite, lumiCloud }, { workspaceId, sessionId }, msg),
+        ),
+      );
+      const bodies = results.map((r) => r.body).filter((b) => b !== undefined);
+      if (bodies.length === 0) return c.body(null, 202);
+      return c.json(bodies, 200);
+    }
+    const res = await handleLumiMcpRpc({ sqlite, lumiCloud }, { workspaceId, sessionId }, payload);
+    if (res.status === 202 || res.body === undefined) {
+      return c.body(null, 202);
+    }
+    return c.json(res.body, res.status as 200 | 400);
+  });
+
+  app.get("/mcp/lumi/:workspaceId", (c) => {
+    if (!verifyMcpToken(c.req.header("x-lumi-mcp-token"))) {
+      return c.json({ error: "Unauthorized MCP request" }, 401);
+    }
+    return c.body(null, 405);
+  });
+
+  app.delete("/mcp/lumi/:workspaceId", (c) => {
+    if (!verifyMcpToken(c.req.header("x-lumi-mcp-token"))) {
+      return c.json({ error: "Unauthorized MCP request" }, 401);
+    }
+    return c.body(null, 204);
+  });
 
   app.get("/healthz", async (c) => {
     const [mediaCaps, wsl, cliEngines] = await Promise.all([
