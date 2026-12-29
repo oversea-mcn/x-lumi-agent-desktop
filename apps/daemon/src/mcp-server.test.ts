@@ -163,6 +163,46 @@ describe("local Lumi Streamable HTTP MCP server", () => {
         result: { content: Array<{ text: string }> };
       };
       expect(tskJson.result.content[0]?.text).toContain("tsk_");
+
+      // 6. 云端 MCP 本地代理端点鉴权与转发
+      const cloudUnauth = await app.request(`/mcp/cloud/${workspace.id}/lumi`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(cloudUnauth.status).toBe(401);
+
+      let capturedPath = "";
+      fakeCloud.proxyRequest = async (req) => {
+        capturedPath = req.apiPath;
+        return {
+          status: 200,
+          contentType: "application/json",
+          body: new TextEncoder().encode(
+            JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }),
+          ).buffer,
+        };
+      };
+      const cloudOk = await app.request(`/mcp/cloud/${workspace.id}/meta-ads`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-lumi-mcp-token": "test-mcp-secret",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(cloudOk.status).toBe(200);
+      expect(capturedPath).toBe(`workspaces/${workspace.id}/mcp/meta-ads`);
+
+      const cloudBlocked = await app.request(`/mcp/cloud/${workspace.id}/workbench`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-lumi-mcp-token": "test-mcp-secret",
+        },
+        body: "{}",
+      });
+      expect(cloudBlocked.status).toBe(404);
     } finally {
       db.close();
     }

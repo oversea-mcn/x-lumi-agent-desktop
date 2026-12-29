@@ -79,7 +79,13 @@ export class LumiCloudAccountStore {
     queryString?: string;
     body?: ArrayBuffer | null;
     contentType?: string | null;
-  }): Promise<{ status: number; contentType: string; body: ArrayBuffer }> {
+    extraHeaders?: Record<string, string>;
+  }): Promise<{
+    status: number;
+    contentType: string;
+    body: ArrayBuffer;
+    mcpSessionId?: string | null;
+  }> {
     if (!this.cookieHeader) {
       const errBytes = new TextEncoder().encode(JSON.stringify({ error: "请先登录 Lumi 账号" }));
       return {
@@ -102,10 +108,18 @@ export class LumiCloudAccountStore {
     const headers: Record<string, string> = {
       cookie: this.cookieHeader,
       origin: this.siteOrigin,
-      accept: "application/json",
+      accept: input.extraHeaders?.accept ?? "application/json",
     };
     if (input.contentType) {
       headers["content-type"] = input.contentType;
+    }
+    if (input.extraHeaders) {
+      for (const [k, v] of Object.entries(input.extraHeaders)) {
+        const low = k.toLowerCase();
+        if (low === "mcp-session-id" || low === "last-event-id" || low === "accept") {
+          headers[low] = v;
+        }
+      }
     }
 
     const method = input.method.toUpperCase();
@@ -119,7 +133,7 @@ export class LumiCloudAccountStore {
         method,
         headers,
         body: hasBody ? input.body : undefined,
-        signal: AbortSignal.timeout(45_000),
+        signal: AbortSignal.timeout(120_000),
       });
       if (upstream.status === 401) {
         this.syncError = "登录态已过期，请重新登录";
@@ -129,6 +143,7 @@ export class LumiCloudAccountStore {
         status: upstream.status,
         contentType: upstream.headers.get("content-type") ?? "application/json; charset=utf-8",
         body: buf,
+        mcpSessionId: upstream.headers.get("mcp-session-id"),
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -218,6 +233,67 @@ export class LumiCloudAccountStore {
         .filter((c) => Boolean(c.connectionId));
     } catch {
       return [];
+    }
+  }
+
+  async fetchWorkspaceCloudMcpCapabilities(wsId: string): Promise<{
+    hasMetaAds: boolean;
+    hasTiktokAds: boolean;
+    customSlugs: string[];
+  }> {
+    if (!this.cookieHeader || !wsId) {
+      return { hasMetaAds: false, hasTiktokAds: false, customSlugs: [] };
+    }
+    try {
+      const [adsRes, mcpRes] = await Promise.all([
+        this.fetchJson(`/api/workspaces/${encodeURIComponent(wsId)}/ad-accounts`).catch(() => ({
+          ok: false,
+          status: 0,
+          data: null,
+        })),
+        this.fetchJson(`/api/workspaces/${encodeURIComponent(wsId)}/mcp-servers`).catch(() => ({
+          ok: false,
+          status: 0,
+          data: null,
+        })),
+      ]);
+
+      let hasMetaAds = false;
+      let hasTiktokAds = false;
+      if (adsRes.ok && typeof adsRes.data === "object" && adsRes.data !== null) {
+        const list =
+          (adsRes.data as { adAccounts?: unknown[]; accounts?: unknown[] }).adAccounts ??
+          (adsRes.data as { accounts?: unknown[] }).accounts ??
+          [];
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            if (!item || typeof item !== "object") continue;
+            const rec = item as Record<string, unknown>;
+            if (rec.disabled) continue;
+            const plat = String(rec.platform ?? "").toLowerCase();
+            if (plat === "meta" || plat === "facebook") hasMetaAds = true;
+            if (plat === "tiktok") hasTiktokAds = true;
+          }
+        }
+      }
+
+      const customSlugs: string[] = [];
+      if (mcpRes.ok && typeof mcpRes.data === "object" && mcpRes.data !== null) {
+        const servers = (mcpRes.data as { servers?: unknown[] }).servers ?? [];
+        if (Array.isArray(servers)) {
+          for (const item of servers) {
+            if (!item || typeof item !== "object") continue;
+            const rec = item as Record<string, unknown>;
+            if (rec.enabled === false) continue;
+            const slug = typeof rec.slug === "string" ? rec.slug.trim() : "";
+            if (/^[a-z0-9_-]{1,64}$/.test(slug)) customSlugs.push(slug);
+          }
+        }
+      }
+
+      return { hasMetaAds, hasTiktokAds, customSlugs };
+    } catch {
+      return { hasMetaAds: false, hasTiktokAds: false, customSlugs: [] };
     }
   }
 

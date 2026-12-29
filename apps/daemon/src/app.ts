@@ -267,6 +267,59 @@ export function createDaemonApp(options: DaemonAppOptions) {
     return c.body(null, 204);
   });
 
+  // 云端 MCP 本地安全代理（本地 CLI 持短期 x-lumi-mcp-token -> Daemon 附云端登录态转 solomcn.com/api/workspaces/:wsId/mcp/*）
+  const forwardCloudMcp = async (
+    c: {
+      req: {
+        method: string;
+        header: (name: string) => string | undefined;
+        arrayBuffer: () => Promise<ArrayBuffer>;
+      };
+      json: (data: unknown, status?: number) => Response;
+    },
+    apiPath: string,
+  ) => {
+    if (!verifyMcpToken(c.req.header("x-lumi-mcp-token"))) {
+      return c.json({ error: "Unauthorized MCP request" }, 401);
+    }
+    const method = c.req.method.toUpperCase();
+    const hasBody = method !== "GET" && method !== "HEAD" && method !== "DELETE";
+    const body = hasBody ? await c.req.arrayBuffer() : null;
+    const extraHeaders: Record<string, string> = {};
+    const accept = c.req.header("accept");
+    const mcpSid = c.req.header("mcp-session-id");
+    const lastEv = c.req.header("last-event-id");
+    if (accept) extraHeaders.accept = accept;
+    if (mcpSid) extraHeaders["mcp-session-id"] = mcpSid;
+    if (lastEv) extraHeaders["last-event-id"] = lastEv;
+
+    const res = await lumiCloud.proxyRequest({
+      method,
+      apiPath,
+      body,
+      contentType: c.req.header("content-type") ?? null,
+      extraHeaders,
+    });
+    const outHeaders: Record<string, string> = { "content-type": res.contentType };
+    if (res.mcpSessionId) outHeaders["mcp-session-id"] = res.mcpSessionId;
+    return new Response(res.body, { status: res.status, headers: outHeaders });
+  };
+
+  app.all("/mcp/cloud/:workspaceId/custom/:slug", async (c) => {
+    const wsId = encodeURIComponent(c.req.param("workspaceId"));
+    const slug = encodeURIComponent(c.req.param("slug"));
+    return forwardCloudMcp(c, `workspaces/${wsId}/mcp/custom/${slug}`);
+  });
+
+  app.all("/mcp/cloud/:workspaceId/:target", async (c) => {
+    const target = c.req.param("target");
+    if (target !== "lumi" && target !== "meta-ads" && target !== "tiktok-ads") {
+      return c.json({ error: "未知的云端 MCP 目标" }, 404);
+    }
+    const wsId = encodeURIComponent(c.req.param("workspaceId"));
+    return forwardCloudMcp(c, `workspaces/${wsId}/mcp/${target}`);
+  });
+
   app.get("/healthz", async (c) => {
     const [mediaCaps, wsl, cliEngines] = await Promise.all([
       detectLocalMediaCapabilities(),

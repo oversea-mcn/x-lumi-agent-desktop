@@ -2,7 +2,12 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { EngineRunRequest, EngineRunResult, LumiAgentEngine } from "@lumi-desktop/engine-core";
+import type {
+  EngineRunRequest,
+  EngineRunResult,
+  LumiAgentEngine,
+  McpHttpServerConfig,
+} from "@lumi-desktop/engine-core";
 import type { EngineKind, RuntimeOptionChoice, SessionRuntimeState } from "@lumi-desktop/shared";
 import { AcpJsonRpcPeer } from "./acp-peer.ts";
 import { buildEnrichedCliPath, detectInstalledCliEngines } from "./detect.ts";
@@ -301,7 +306,7 @@ export function buildNativeCliArgs(options: {
   model?: string | null;
   effort?: string | null;
   mcpConfigPath?: string;
-  mcp?: { url: string; authToken: string };
+  mcpServers?: McpHttpServerConfig[];
   promptForPositionalFallback?: string;
 }): { args: string[]; useStdin: boolean; isJsonLines: boolean } {
   const model = options.model && options.model !== "default" ? options.model : null;
@@ -330,13 +335,16 @@ export function buildNativeCliArgs(options: {
     const args = options.externalSessionId
       ? ["exec", "resume", "--json", "--skip-git-repo-check", "--full-auto"]
       : ["exec", "--json", "--skip-git-repo-check", "--full-auto"];
-    if (options.mcp) {
-      args.push(
-        "-c",
-        `mcp_servers.lumi.url="${options.mcp.url}"`,
-        "-c",
-        `mcp_servers.lumi.http_headers.x-lumi-mcp-token="${options.mcp.authToken}"`,
-      );
+    if (options.mcpServers && options.mcpServers.length > 0) {
+      for (const srv of options.mcpServers) {
+        const key = srv.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+        args.push(
+          "-c",
+          `mcp_servers.${key}.url="${srv.url}"`,
+          "-c",
+          `mcp_servers.${key}.http_headers.x-lumi-mcp-token="${srv.authToken}"`,
+        );
+      }
     }
     if (model) args.push("-m", model);
     if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
@@ -598,15 +606,18 @@ export class AcpCliEngine implements LumiAgentEngine {
     sessionId: string,
     workspaceDir: string,
     spec: { command: string; args: string[] },
-    mcp?: { url: string; authToken: string },
+    mcpServersList?: McpHttpServerConfig[],
   ): Promise<LiveAcpSession> {
     const existing = this.liveSessions.get(sessionId);
-    const desiredMcpUrl = mcp?.url ?? null;
+    const desiredFingerprint =
+      mcpServersList && mcpServersList.length > 0
+        ? mcpServersList.map((s) => `${s.name}=${s.url}`).join("|")
+        : null;
     if (
       existing &&
       !existing.peer.closed &&
       existing.cwd === workspaceDir &&
-      (!desiredMcpUrl || existing.mcpUrl === desiredMcpUrl)
+      (!desiredFingerprint || existing.mcpUrl === desiredFingerprint)
     ) {
       return existing;
     }
@@ -680,16 +691,12 @@ export class AcpCliEngine implements LumiAgentEngine {
         30_000,
       );
 
-      const mcpServers = mcp
-        ? [
-            {
-              type: "http",
-              name: "lumi",
-              url: mcp.url,
-              headers: [{ name: "x-lumi-mcp-token", value: mcp.authToken }],
-            },
-          ]
-        : [];
+      const mcpServers = (mcpServersList ?? []).map((srv) => ({
+        type: "http",
+        name: srv.name,
+        url: srv.url,
+        headers: [{ name: "x-lumi-mcp-token", value: srv.authToken }],
+      }));
 
       const newRes = await peer.request<{
         sessionId?: string;
@@ -716,7 +723,7 @@ export class AcpCliEngine implements LumiAgentEngine {
         peer,
         acpSessionId: newRes.sessionId,
         cwd: workspaceDir,
-        mcpUrl: desiredMcpUrl,
+        mcpUrl: desiredFingerprint,
         systemPromptSent: false,
         modelConfigId: cfg.modelConfigId,
         effortConfigId: cfg.effortConfigId,
@@ -911,7 +918,7 @@ export class AcpCliEngine implements LumiAgentEngine {
         request.sessionId,
         request.workspaceDir,
         spec,
-        request.mcp,
+        request.mcpServers,
       );
     } catch (err) {
       return {
@@ -1049,27 +1056,24 @@ export class AcpCliEngine implements LumiAgentEngine {
       : `${request.systemPrompt}\n\n---\n用户需求：\n${request.prompt}`;
 
     let claudeMcpConfigPath: string | undefined;
-    if (this.kind === "acp-claude" && request.mcp) {
+    if (this.kind === "acp-claude" && request.mcpServers && request.mcpServers.length > 0) {
       try {
         const safeSid = request.sessionId.replace(/[^a-zA-Z0-9_-]/g, "_");
         claudeMcpConfigPath = join(tmpdir(), `lumi-mcp-${safeSid}.json`);
-        writeFileSync(
-          claudeMcpConfigPath,
-          JSON.stringify(
-            {
-              mcpServers: {
-                lumi: {
-                  type: "http",
-                  url: request.mcp.url,
-                  headers: { "x-lumi-mcp-token": request.mcp.authToken },
-                },
-              },
-            },
-            null,
-            2,
-          ),
-          { mode: 0o600 },
-        );
+        const serversMap: Record<
+          string,
+          { type: "http"; url: string; headers: Record<string, string> }
+        > = {};
+        for (const srv of request.mcpServers) {
+          serversMap[srv.name] = {
+            type: "http",
+            url: srv.url,
+            headers: { "x-lumi-mcp-token": srv.authToken },
+          };
+        }
+        writeFileSync(claudeMcpConfigPath, JSON.stringify({ mcpServers: serversMap }, null, 2), {
+          mode: 0o600,
+        });
       } catch {
         claudeMcpConfigPath = undefined;
       }
@@ -1081,7 +1085,7 @@ export class AcpCliEngine implements LumiAgentEngine {
       model: nativeState.currentModel,
       effort: nativeState.currentEffort,
       mcpConfigPath: claudeMcpConfigPath,
-      mcp: request.mcp,
+      mcpServers: request.mcpServers,
       promptForPositionalFallback: promptText,
     });
 

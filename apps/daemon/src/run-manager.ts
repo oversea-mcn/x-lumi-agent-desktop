@@ -155,12 +155,15 @@ export class RunManager {
           summary: string;
           content: string;
         }> = [];
+        let cloudMcpCaps = { hasMetaAds: false, hasTiktokAds: false, customSlugs: [] as string[] };
         if (this.lumiCloud?.isSignedIn()) {
-          const [kbDocs, conns] = await Promise.all([
+          const [kbDocs, conns, mcpCaps] = await Promise.all([
             this.lumiCloud.fetchWorkspaceKnowledge(workspace.id),
             this.lumiCloud.fetchWorkspaceConnections(workspace.id),
+            this.lumiCloud.fetchWorkspaceCloudMcpCapabilities(workspace.id),
           ]);
           cloudKnowledgeDocs = kbDocs;
+          cloudMcpCaps = mcpCaps;
           if (kbDocs.length > 0) {
             try {
               const kbDir = join(workspace.rootDir, ".lumi", "knowledge");
@@ -193,6 +196,49 @@ export class RunManager {
           }
         }
 
+        const mcpServers: Array<{ name: string; url: string; authToken: string }> = [];
+        if (this.mcpOptions) {
+          const base = this.mcpOptions.daemonSelfUrl;
+          const token = this.mcpOptions.mcpAuthToken;
+          const encWs = encodeURIComponent(workspace.id);
+          const encSes = encodeURIComponent(session.id);
+          // 1. 本地 Lumi MCP（本地素材/FFmpeg、本地签核、本地定时任务、云端评论/账号/数据/知识库）
+          mcpServers.push({
+            name: "lumi",
+            url: `${base}/mcp/lumi/${encWs}?sessionId=${encSes}`,
+            authToken: token,
+          });
+          // 2. 云端 Lumi / 广告 / 自定义远程 MCP（找对标/抓爆款/生图/Meta&TikTok官方广告MCP）
+          if (this.lumiCloud?.isSignedIn()) {
+            mcpServers.push({
+              name: "lumi-cloud",
+              url: `${base}/mcp/cloud/${encWs}/lumi`,
+              authToken: token,
+            });
+            if (cloudMcpCaps.hasMetaAds) {
+              mcpServers.push({
+                name: "meta-ads",
+                url: `${base}/mcp/cloud/${encWs}/meta-ads`,
+                authToken: token,
+              });
+            }
+            if (cloudMcpCaps.hasTiktokAds) {
+              mcpServers.push({
+                name: "tiktok-ads",
+                url: `${base}/mcp/cloud/${encWs}/tiktok-ads`,
+                authToken: token,
+              });
+            }
+            for (const slug of cloudMcpCaps.customSlugs) {
+              mcpServers.push({
+                name: `custom-${slug}`,
+                url: `${base}/mcp/cloud/${encWs}/custom/${encodeURIComponent(slug)}`,
+                authToken: token,
+              });
+            }
+          }
+        }
+
         const result = await engine.runTurn({
           runId,
           workspaceId: workspace.id,
@@ -206,12 +252,7 @@ export class RunManager {
           wslDistro: input.wslDistro,
           systemPrompt: `${DEFAULT_SYSTEM_PROMPT}\n\n当前品牌空间：${workspace.name}${workspace.brandTag ? `（${workspace.brandTag}）` : ""}\n本机素材目录：${workspace.rootDir}\n内置运营技能清单：${availableSkillsLine}${cloudContextSection}${skillInjectSection}`,
           secrets: this.secrets,
-          mcp: this.mcpOptions
-            ? {
-                url: `${this.mcpOptions.daemonSelfUrl}/mcp/lumi/${encodeURIComponent(workspace.id)}?sessionId=${encodeURIComponent(session.id)}`,
-                authToken: this.mcpOptions.mcpAuthToken,
-              }
-            : undefined,
+          mcpServers: mcpServers.length > 0 ? mcpServers : undefined,
           knowledge: {
             search: (query) => {
               const q = query.trim().toLowerCase();

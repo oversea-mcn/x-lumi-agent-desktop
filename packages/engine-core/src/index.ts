@@ -50,6 +50,12 @@ export interface TaskToolBridge {
   create(input: { name: string; prompt: string; intervalMinutes: number }): ScheduledTaskDto;
 }
 
+export interface McpHttpServerConfig {
+  name: string;
+  url: string;
+  authToken: string;
+}
+
 export interface EngineRunRequest {
   runId: string;
   workspaceId: string;
@@ -66,11 +72,8 @@ export interface EngineRunRequest {
   approvals: ApprovalProposalHandler;
   knowledge?: KnowledgeToolBridge;
   tasks?: TaskToolBridge;
-  /** 本地 Daemon 暴露的 Streamable HTTP Lumi MCP 地址（供 Antigravity / Claude Code / Codex / Gemini 挂载）。 */
-  mcp?: {
-    url: string;
-    authToken: string;
-  };
+  /** 挂载给外部 CLI 运行时的 Streamable HTTP MCP 清单（本地 Lumi + 云端 Lumi / 广告 / 自定义 MCP）。 */
+  mcpServers?: McpHttpServerConfig[];
   abortSignal: AbortSignal;
   onEvent: (event: LumiRunEvent) => void;
 }
