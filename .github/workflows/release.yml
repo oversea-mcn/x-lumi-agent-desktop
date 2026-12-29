@@ -18,6 +18,15 @@ on:
         description: "Create GitHub Release as draft"
         type: boolean
         default: true
+      target_platform:
+        description: "Build all platforms or backfill a single platform"
+        type: choice
+        default: all
+        options:
+          - all
+          - macos
+          - windows
+          - linux
 
 permissions:
   contents: write
@@ -92,36 +101,48 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS (arm64 + x64)
-            os: macos-15-intel
+          - key: macos
+            label: macOS (arm64 + x64)
+            os: macos-26
             platform_flag: --mac
             artifact_name: lumi-desktop-macos
-          - label: Windows (x64)
+          - key: windows
+            label: Windows (x64)
             os: windows-latest
             platform_flag: --win
             artifact_name: lumi-desktop-windows
-          - label: Linux (x64)
+          - key: linux
+            label: Linux (x64)
             os: ubuntu-latest
             platform_flag: --linux
             artifact_name: lumi-desktop-linux
 
     steps:
+      - name: Skip unselected platform
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.target_platform != 'all' && github.event.inputs.target_platform != matrix.key
+        run: echo "Skipping ${{ matrix.key }} (selected ${{ github.event.inputs.target_platform }})"
+
       - name: Checkout
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
         uses: actions/checkout@v4
 
       - name: Setup pnpm
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
         uses: pnpm/action-setup@v4
 
       - name: Setup Node.js 22
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
 
       - name: Install dependencies
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
         run: pnpm install --frozen-lockfile
 
       - name: Sync version to ${{ needs.verify.outputs.version }}
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
         shell: bash
         run: |
           node -e '
@@ -135,9 +156,11 @@ jobs:
           ' "${{ needs.verify.outputs.version }}"
 
       - name: Build Daemon bundle & Electron app
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
         run: pnpm build
 
       - name: Package installer (${{ matrix.label }})
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
         shell: bash
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -158,6 +181,7 @@ jobs:
             --publish never
 
       - name: Collect distributable artifacts
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
         shell: bash
         run: |
           mkdir -p dist-upload
@@ -168,6 +192,7 @@ jobs:
           ls -lh dist-upload/
 
       - name: Upload build artifacts
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
@@ -178,24 +203,31 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [verify, build]
-    if: needs.verify.outputs.should_release == 'true'
+    if: always() && needs.verify.result == 'success' && needs.verify.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
-      - name: Download all platform artifacts
+      - name: Download all available platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
+        shell: bash
         working-directory: release-assets
         run: |
-          sha256sum *.dmg *.zip *.exe *.AppImage > SHA256SUMS.txt
+          shopt -s nullglob
+          files=( *.dmg *.zip *.exe *.AppImage )
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No platform installers were built" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.verify.outputs.tag }}
@@ -203,6 +235,7 @@ jobs:
           draft: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.draft == 'true' }}
           prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
+          fail_on_unmatched_files: false
           files: |
             release-assets/*.dmg
             release-assets/*.zip
