@@ -129,6 +129,13 @@ export function NewWorkspaceModal({
 
 interface SettingsModalProps {
   open: boolean;
+  isWin?: boolean;
+  wslAvailable?: boolean;
+  wslDistros?: string[];
+  executionTarget?: "local" | "wsl";
+  wslDistro?: string | null;
+  switchingHost?: boolean;
+  onSelectExecutionTarget?: (target: "local" | "wsl", distro?: string | null) => void;
   providers: ProviderItem[];
   hasLumipathToken: boolean;
   selectedProvider: ByokProviderId;
@@ -171,6 +178,13 @@ const QUICK_MODELS: Partial<Record<ByokProviderId, Array<{ id: string; label: st
 
 export function SettingsModal({
   open,
+  isWin = false,
+  wslAvailable = false,
+  wslDistros = [],
+  executionTarget = "local",
+  wslDistro = null,
+  switchingHost = false,
+  onSelectExecutionTarget,
   providers,
   hasLumipathToken,
   selectedProvider,
@@ -218,6 +232,59 @@ export function SettingsModal({
         </div>
 
         <div className="space-y-3.5 text-xs">
+          {isWin && wslAvailable && onSelectExecutionTarget && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2.5">
+              <div>
+                <div className="font-medium text-ink">运行环境</div>
+                <div className="text-[11px] text-ink-muted">
+                  选择在本机 Windows 或 WSL 中运行工具与 CLI
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="flex items-center rounded-lg border border-border bg-muted/50 p-0.5 text-[11.5px]">
+                  <button
+                    type="button"
+                    disabled={switchingHost}
+                    onClick={() => onSelectExecutionTarget("local")}
+                    className={`cursor-pointer rounded-md px-2.5 py-1 transition ${
+                      executionTarget === "local"
+                        ? "bg-card font-medium text-ink shadow-2xs"
+                        : "text-ink-muted hover:text-ink"
+                    }`}
+                  >
+                    Windows 本机
+                  </button>
+                  <button
+                    type="button"
+                    disabled={switchingHost}
+                    onClick={() => onSelectExecutionTarget("wsl", wslDistro ?? wslDistros[0])}
+                    className={`cursor-pointer rounded-md px-2.5 py-1 transition ${
+                      executionTarget === "wsl"
+                        ? "bg-card font-medium text-ink shadow-2xs"
+                        : "text-ink-muted hover:text-ink"
+                    }`}
+                  >
+                    WSL
+                  </button>
+                </div>
+                {executionTarget === "wsl" && wslDistros.length > 1 && (
+                  <select
+                    value={wslDistro ?? wslDistros[0] ?? ""}
+                    disabled={switchingHost}
+                    onChange={(e) => onSelectExecutionTarget("wsl", e.target.value)}
+                    className="h-7 rounded-md border border-input bg-background px-2 text-[11.5px] text-ink outline-none"
+                  >
+                    {wslDistros.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* 可视化服务标签选择 */}
           <div className="flex flex-wrap gap-1.5">
             {providers.map((p) => {

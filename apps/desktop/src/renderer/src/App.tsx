@@ -1636,35 +1636,6 @@ export function App() {
                       </div>
 
                       <div className="flex items-center gap-1.5">
-                        {isWin && (hostStatus?.wsl.available || health?.wsl?.available) && (
-                          <div className="mr-1 flex items-center rounded-lg border border-border bg-muted/50 p-0.5 text-[11px]">
-                            <button
-                              type="button"
-                              disabled={switchingHost}
-                              onClick={() => void handleSelectExecutionTarget("local")}
-                              className={`cursor-pointer rounded-md px-1.5 py-0.5 transition ${
-                                executionTarget === "local"
-                                  ? "bg-card font-medium text-foreground shadow-2xs"
-                                  : "text-muted-foreground hover:text-foreground"
-                              }`}
-                            >
-                              Win
-                            </button>
-                            <button
-                              type="button"
-                              disabled={switchingHost}
-                              onClick={() => void handleSelectExecutionTarget("wsl")}
-                              className={`cursor-pointer rounded-md px-1.5 py-0.5 transition ${
-                                executionTarget === "wsl"
-                                  ? "bg-card font-medium text-foreground shadow-2xs"
-                                  : "text-muted-foreground hover:text-foreground"
-                              }`}
-                            >
-                              WSL
-                            </button>
-                          </div>
-                        )}
-
                         <RuntimeModelPopover
                           activeEngine={activeEngine}
                           activePiModelId={activeModelId}
@@ -1851,6 +1822,13 @@ export function App() {
 
         <SettingsModal
           open={showSettingsModal}
+          isWin={isWin}
+          wslAvailable={Boolean(hostStatus?.wsl.available || health?.wsl?.available)}
+          wslDistros={hostStatus?.wsl.distros ?? health?.wsl?.distros ?? []}
+          executionTarget={executionTarget}
+          wslDistro={wslDistro}
+          switchingHost={switchingHost}
+          onSelectExecutionTarget={(t, d) => void handleSelectExecutionTarget(t, d)}
           providers={providers}
           hasLumipathToken={hasLumipathToken}
           selectedProvider={settingsProvider}
