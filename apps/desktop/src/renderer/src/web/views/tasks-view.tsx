@@ -41,7 +41,6 @@ import { Switch } from "@/components/ui/switch";
 import {
   type Caller,
   type DeliveryChannelItem,
-  deliveryChannelsApi,
   type Me,
   type TaskDeliveryChannelType,
   type TaskItem,
@@ -311,7 +310,7 @@ export function TasksView({
   userEmail,
   workspaceId,
   onOpenConversation,
-  onStartChat,
+  onStartChat: _onStartChat,
   onOpenNotificationSettings,
   onConversationsChanged,
   onToast,
@@ -347,12 +346,12 @@ export function TasksView({
       return;
     }
     try {
-      const [taskList, chList] = await Promise.all([
-        tasksApi.list(identity, workspaceId, { parentId: "root", limit: 200 }),
-        deliveryChannelsApi.list(identity, workspaceId).catch(() => []),
-      ]);
+      const taskList = await tasksApi.list(identity, workspaceId, {
+        parentId: "root",
+        limit: 200,
+      });
       setTasks(taskList);
-      setFeishuChannels(chList);
+      setFeishuChannels([]);
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : "加载定时任务失败");
     } finally {
@@ -431,19 +430,38 @@ export function TasksView({
     setDialogOpen(true);
   };
 
-  const handleQuickChatSubmit = (e: React.FormEvent) => {
+  const handleQuickChatSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = quickChatText.trim();
-    if (!trimmed) return;
-    if (onStartChat) {
-      setQuickChatText("");
-      onStartChat(`帮我安排一个定时任务：${trimmed}`);
-      return;
+    if (!trimmed || !workspaceId) return;
+    try {
+      const preview = await tasksApi.previewSchedule(identity, {
+        scheduleText: trimmed,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai",
+        count: 1,
+      });
+      if (preview.schedule) {
+        const created = await tasksApi.create(identity, workspaceId, {
+          title: trimmed.slice(0, 32),
+          prompt: trimmed,
+          schedule: preview.schedule,
+          sessionMode: "isolated",
+          deliveryPolicy: { mode: "always", channels: ["in_app"] },
+        });
+        setQuickChatText("");
+        setTasks((prev) => [created, ...prev]);
+        onToast?.(
+          `已创建本地定时任务「${created.title}」（${preview.label ?? formatScheduleText(preview.schedule)}）`,
+        );
+        return;
+      }
+    } catch {
+      // 解析失败时打开预填弹窗让用户自选周期
     }
-    // 兜底：若未注入 onStartChat，直接预填进自由表单弹窗
+    setQuickChatText("");
     openCreate({
       id: "custom",
-      title: "",
+      title: trimmed.slice(0, 32),
       description: "",
       prompt: trimmed,
       schedule: { kind: "cron", expr: "0 9 * * *", timezone: "Asia/Shanghai" },
@@ -480,6 +498,10 @@ export function TasksView({
     );
   }
 
+  const isWinOverlay =
+    typeof window !== "undefined" &&
+    (window as { lumiDesktop?: { platform?: string } }).lumiDesktop?.platform === "win32";
+
   return (
     <>
       {selectedTask ? (
@@ -500,10 +522,21 @@ export function TasksView({
       ) : (
         <div className="h-full overflow-y-auto px-7 py-5 [scrollbar-gutter:stable]">
           <div className="mx-auto flex w-full max-w-[1280px] flex-col gap-5">
-            {/* 顶栏（对齐原型 SchedView） */}
-            <div className="flex min-h-11 flex-wrap items-center justify-between gap-3 border-b border-border/80 pb-2.5">
-              <h1 className="text-[20px] font-semibold tracking-tight text-foreground">定时任务</h1>
-              <div className="flex items-center gap-2">
+            {/* 顶栏（Windows 留出右上角系统窗口控制按钮边距） */}
+            <div
+              className={`titlebar-drag flex min-h-11 flex-wrap items-center justify-between gap-3 border-b border-border/80 pb-2.5 ${
+                isWinOverlay ? "pr-[148px]" : ""
+              }`}
+            >
+              <div className="titlebar-no-drag flex items-center gap-2">
+                <h1 className="text-[20px] font-semibold tracking-tight text-foreground">
+                  定时任务
+                </h1>
+                <Badge variant="muted" className="text-[11px] font-normal">
+                  本地调度
+                </Badge>
+              </div>
+              <div className="titlebar-no-drag flex items-center gap-2">
                 {tasks.length > 0 && (
                   <label className="relative flex items-center">
                     <Search className="pointer-events-none absolute left-3 size-3.5 text-muted-foreground" />
@@ -985,12 +1018,20 @@ function TaskDetailView({
       ? task.note.state.taskConversationId
       : null);
 
+  const isWinDetailOverlay =
+    typeof window !== "undefined" &&
+    (window as { lumiDesktop?: { platform?: string } }).lumiDesktop?.platform === "win32";
+
   return (
     <div className="h-full overflow-y-auto px-7 py-5 [scrollbar-gutter:stable]">
       <div className="mx-auto flex w-full max-w-[1280px] flex-col gap-4">
         {/* 顶部面包屑 + 快捷切换任务 + 操作栏 */}
-        <div className="flex min-h-11 flex-wrap items-center justify-between gap-3 border-b border-border/80 pb-2.5">
-          <div className="flex items-center gap-2.5">
+        <div
+          className={`titlebar-drag flex min-h-11 flex-wrap items-center justify-between gap-3 border-b border-border/80 pb-2.5 ${
+            isWinDetailOverlay ? "pr-[148px]" : ""
+          }`}
+        >
+          <div className="titlebar-no-drag flex items-center gap-2.5">
             <button
               type="button"
               onClick={onBack}

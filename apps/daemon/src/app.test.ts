@@ -236,4 +236,117 @@ describe("daemon HTTP + SSE contract", () => {
       db.close();
     }
   });
+
+  it("manages 100% local scheduled tasks lifecycle (preview, create, pause, resume, run-now, runs, cancel)", async () => {
+    const wsDir = mkdtempSync(join(tmpdir(), "lumi-daemon-tasks-"));
+    temps.push(wsDir);
+
+    const fakePiEngine: LumiAgentEngine = {
+      kind: "pi",
+      async runTurn(request) {
+        request.onEvent({
+          type: "run_started",
+          runId: request.runId,
+          engineKind: "pi",
+          at: Date.now(),
+        });
+        return {
+          assistantText: "本地巡检完成：发现 2 条高意向评论。",
+          status: "completed",
+        };
+      },
+      async cancel() {},
+    };
+
+    const db = openDatabase(":memory:");
+    try {
+      const { app } = createDaemonApp({
+        sqlite: db.sqlite,
+        piEngine: fakePiEngine,
+      });
+
+      const wsRes = await app.request("/api/workspaces", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Local Tasks WS", rootDir: wsDir }),
+      });
+      const { workspace } = (await wsRes.json()) as { workspace: { id: string } };
+
+      // 1. 预览自然语言定时规则
+      const previewRes = await app.request("/api/local-tasks/preview-schedule", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scheduleText: "每天 09:00 检查本地素材", count: 3 }),
+      });
+      expect(previewRes.status).toBe(200);
+      const preview = (await previewRes.json()) as {
+        schedule: { kind: string; expr?: string } | null;
+        nextRuns: string[];
+      };
+      expect(preview.schedule?.kind).toBe("cron");
+      expect(preview.nextRuns).toHaveLength(3);
+
+      // 2. 创建本地定时任务（cron）
+      const createRes = await app.request(`/api/workspaces/${workspace.id}/local-tasks`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "每日本地巡检",
+          prompt: "检查本地素材并整理摘要",
+          schedule: preview.schedule,
+          sessionMode: "isolated",
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as {
+        id: string;
+        status: string;
+        nextRunAt: string | null;
+      };
+      expect(created.status).toBe("pending");
+      expect(created.nextRunAt).not.toBeNull();
+
+      // 3. 暂停与恢复
+      const pauseRes = await app.request(`/api/local-tasks/${created.id}/pause`, {
+        method: "POST",
+      });
+      expect(((await pauseRes.json()) as { status: string }).status).toBe("paused");
+
+      const resumeRes = await app.request(`/api/local-tasks/${created.id}/resume`, {
+        method: "POST",
+      });
+      const resumed = (await resumeRes.json()) as { status: string; nextRunAt: string | null };
+      expect(resumed.status).toBe("pending");
+      expect(resumed.nextRunAt).not.toBeNull();
+
+      // 4. 立即运行并等待完成，验证运行历史与本地会话
+      const runNowRes = await app.request(`/api/local-tasks/${created.id}/run-now`, {
+        method: "POST",
+      });
+      const runNow = (await runNowRes.json()) as {
+        executed: boolean;
+        run: { id: string; conversationId: string | null } | null;
+      };
+      expect(runNow.executed).toBe(true);
+      expect(runNow.run?.conversationId).toBeTruthy();
+
+      await new Promise((r) => setTimeout(r, 80));
+
+      const runsRes = await app.request(`/api/local-tasks/${created.id}/runs`);
+      const runsJson = (await runsRes.json()) as {
+        items: Array<{ status: string; summary: string | null }>;
+      };
+      expect(runsJson.items).toHaveLength(1);
+      expect(runsJson.items[0]?.status).toBe("succeeded");
+      expect(runsJson.items[0]?.summary).toContain("本地巡检完成");
+
+      // 5. 停止/归档
+      const cancelRes = await app.request(`/api/local-tasks/${created.id}/cancel`, {
+        method: "POST",
+      });
+      expect(((await cancelRes.json()) as { status: string }).status).toBe("canceled");
+    } finally {
+      db.close();
+    }
+  });
 });

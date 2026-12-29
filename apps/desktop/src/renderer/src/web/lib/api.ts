@@ -19,6 +19,38 @@ async function cloudApiUrl(path: string): Promise<string> {
   return `${base}/api/cloud${normalized.startsWith("/") ? normalized : `/${normalized}`}`;
 }
 
+async function localDaemonApiUrl(path: string): Promise<string> {
+  const base = await resolveDaemonBaseUrl();
+  cachedDaemonBase = base;
+  const normalized = path.startsWith("/api/") ? path.slice(4) : path;
+  return `${base}/api${normalized.startsWith("/") ? normalized : `/${normalized}`}`;
+}
+
+async function localApi<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(await localDaemonApiUrl(path), {
+    method: body === undefined ? "GET" : "POST",
+    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok) throw await errorOf(res);
+  return (await res.json()) as T;
+}
+
+async function localApiMethod<T>(
+  method: "PUT" | "PATCH" | "DELETE",
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await fetch(await localDaemonApiUrl(path), {
+    method,
+    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) throw await errorOf(res);
+  return (await res.json()) as T;
+}
+
 /** 本地开发鉴权(构建期定死);线上构建不设,开发身份的表单和请求头都不会出现。 */
 export const DEV_AUTH = import.meta.env.VITE_LUMI_DEV_AUTH === "1";
 
@@ -1505,7 +1537,7 @@ export interface UpdateTaskPayload {
 
 export const tasksApi = {
   previewSchedule(
-    id: Caller,
+    _id: Caller,
     body: {
       schedule?: TaskSchedule | null;
       scheduleText?: string | null;
@@ -1513,13 +1545,35 @@ export const tasksApi = {
       count?: number;
     },
   ): Promise<SchedulePreviewResult> {
-    return api<SchedulePreviewResult>(id, "/tasks/preview-schedule", body);
+    return localApi<SchedulePreviewResult>("/local-tasks/preview-schedule", body);
   },
-  health(id: Caller, workspaceId: string): Promise<TaskHealthReport> {
-    return api<TaskHealthReport>(id, `/workspaces/${encodeURIComponent(workspaceId)}/tasks/health`);
+  async health(_id: Caller, workspaceId: string): Promise<TaskHealthReport> {
+    const items = await tasksApi.list(null, workspaceId);
+    const statusCounts: Record<TaskStatus, number> = {
+      pending: 0,
+      running: 0,
+      waiting: 0,
+      paused: 0,
+      completed: 0,
+      failed: 0,
+      canceled: 0,
+    };
+    for (const item of items) {
+      statusCounts[item.status] = (statusCounts[item.status] ?? 0) + 1;
+    }
+    return {
+      checkedAt: new Date().toISOString(),
+      healthy: statusCounts.failed === 0,
+      totalScanned: items.length,
+      statusCounts,
+      criticalCount: statusCounts.failed,
+      warnCount: 0,
+      repairedCount: 0,
+      findings: [],
+    };
   },
   async list(
-    id: Caller,
+    _id: Caller,
     workspaceId: string,
     opts?: {
       status?: TaskStatus;
@@ -1530,34 +1584,27 @@ export const tasksApi = {
   ): Promise<TaskItem[]> {
     const qs = new URLSearchParams();
     if (opts?.status) qs.set("status", opts.status);
-    if (opts?.parentId !== undefined) qs.set("parentId", opts.parentId);
-    if (opts?.conversationId) qs.set("conversationId", opts.conversationId);
     if (opts?.limit) qs.set("limit", String(opts.limit));
     const suffix = qs.size ? `?${qs}` : "";
-    const res = await api<{ items?: TaskItem[] }>(
-      id,
-      `/workspaces/${encodeURIComponent(workspaceId)}/tasks${suffix}`,
+    const res = await localApi<{ items?: TaskItem[] }>(
+      `/workspaces/${encodeURIComponent(workspaceId)}/local-tasks${suffix}`,
     );
     return Array.isArray(res.items) ? res.items : [];
   },
-  get(id: Caller, taskId: string): Promise<TaskItem> {
-    return api<TaskItem>(id, `/tasks/${encodeURIComponent(taskId)}`);
+  get(_id: Caller, taskId: string): Promise<TaskItem> {
+    return localApi<TaskItem>(`/local-tasks/${encodeURIComponent(taskId)}`);
   },
-  async listChildren(id: Caller, taskId: string): Promise<TaskItem[]> {
-    const res = await api<{ items?: TaskItem[] }>(
-      id,
-      `/tasks/${encodeURIComponent(taskId)}/children`,
-    );
-    return Array.isArray(res.items) ? res.items : [];
+  async listChildren(_id: Caller, _taskId: string): Promise<TaskItem[]> {
+    return [];
   },
-  create(id: Caller, workspaceId: string, body: CreateTaskPayload): Promise<TaskItem> {
-    return api<TaskItem>(id, `/workspaces/${encodeURIComponent(workspaceId)}/tasks`, body);
+  create(_id: Caller, workspaceId: string, body: CreateTaskPayload): Promise<TaskItem> {
+    return localApi<TaskItem>(`/workspaces/${encodeURIComponent(workspaceId)}/local-tasks`, body);
   },
-  update(id: Caller, taskId: string, body: UpdateTaskPayload): Promise<TaskItem> {
-    return apiMethod<TaskItem>(id, "PATCH", `/tasks/${encodeURIComponent(taskId)}`, body);
+  update(_id: Caller, taskId: string, body: UpdateTaskPayload): Promise<TaskItem> {
+    return localApiMethod<TaskItem>("PATCH", `/local-tasks/${encodeURIComponent(taskId)}`, body);
   },
   wake(
-    id: Caller,
+    _id: Caller,
     taskId: string,
   ): Promise<{
     executed: boolean;
@@ -1565,25 +1612,24 @@ export const tasksApi = {
     task: TaskItem | null;
     run?: TaskRunItem | null;
   }> {
-    return api<{
+    return localApi<{
       executed: boolean;
       reason: string | null;
       task: TaskItem | null;
       run?: TaskRunItem | null;
-    }>(id, `/tasks/${encodeURIComponent(taskId)}/wake`, {});
+    }>(`/local-tasks/${encodeURIComponent(taskId)}/wake`, {});
   },
-  pause(id: Caller, taskId: string, reason?: string): Promise<TaskItem> {
-    return api<TaskItem>(
-      id,
-      `/tasks/${encodeURIComponent(taskId)}/pause`,
+  pause(_id: Caller, taskId: string, reason?: string): Promise<TaskItem> {
+    return localApi<TaskItem>(
+      `/local-tasks/${encodeURIComponent(taskId)}/pause`,
       reason ? { reason } : {},
     );
   },
-  resume(id: Caller, taskId: string): Promise<TaskItem> {
-    return api<TaskItem>(id, `/tasks/${encodeURIComponent(taskId)}/resume`, {});
+  resume(_id: Caller, taskId: string): Promise<TaskItem> {
+    return localApi<TaskItem>(`/local-tasks/${encodeURIComponent(taskId)}/resume`, {});
   },
   runNow(
-    id: Caller,
+    _id: Caller,
     taskId: string,
   ): Promise<{
     executed: boolean;
@@ -1591,22 +1637,21 @@ export const tasksApi = {
     task: TaskItem | null;
     run: TaskRunItem | null;
   }> {
-    return api<{
+    return localApi<{
       executed: boolean;
       reason: string | null;
       task: TaskItem | null;
       run: TaskRunItem | null;
-    }>(id, `/tasks/${encodeURIComponent(taskId)}/run-now`, {});
+    }>(`/local-tasks/${encodeURIComponent(taskId)}/run-now`, {});
   },
-  async listRuns(id: Caller, taskId: string, limit = 50): Promise<TaskRunItem[]> {
-    const res = await api<{ items?: TaskRunItem[] }>(
-      id,
-      `/tasks/${encodeURIComponent(taskId)}/runs?limit=${encodeURIComponent(String(limit))}`,
+  async listRuns(_id: Caller, taskId: string, limit = 50): Promise<TaskRunItem[]> {
+    const res = await localApi<{ items?: TaskRunItem[] }>(
+      `/local-tasks/${encodeURIComponent(taskId)}/runs?limit=${encodeURIComponent(String(limit))}`,
     );
     return Array.isArray(res.items) ? res.items : [];
   },
   retryRun(
-    id: Caller,
+    _id: Caller,
     runId: string,
   ): Promise<{
     executed: boolean;
@@ -1614,19 +1659,19 @@ export const tasksApi = {
     task: TaskItem | null;
     run: TaskRunItem | null;
   }> {
-    return api<{
+    return localApi<{
       executed: boolean;
       reason: string | null;
       task: TaskItem | null;
       run: TaskRunItem | null;
-    }>(id, `/task-runs/${encodeURIComponent(runId)}/retry`, {});
+    }>(`/local-task-runs/${encodeURIComponent(runId)}/retry`, {});
   },
   cancel(
-    id: Caller,
+    _id: Caller,
     taskId: string,
     opts?: { reason?: string; cascadeChildren?: boolean },
   ): Promise<TaskItem> {
-    return api<TaskItem>(id, `/tasks/${encodeURIComponent(taskId)}/cancel`, opts ?? {});
+    return localApi<TaskItem>(`/local-tasks/${encodeURIComponent(taskId)}/cancel`, opts ?? {});
   },
 };
 

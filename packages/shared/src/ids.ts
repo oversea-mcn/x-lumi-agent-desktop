@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 
-export type IdPrefix = "ws" | "ses" | "run" | "apr" | "ast" | "prv" | "tsk" | "kno";
+export type IdPrefix = "ws" | "ses" | "run" | "apr" | "ast" | "prv" | "tsk" | "trun" | "kno";
 
 export function makeId(prefix: IdPrefix): string {
   return `${prefix}_${randomBytes(9).toString("hex")}`;

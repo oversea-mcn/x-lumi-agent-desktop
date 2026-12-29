@@ -369,11 +369,10 @@ export function App() {
     }
   }, [lumiAccount?.signedIn, loadCloudQuota]);
 
-  const isCloudPage =
-    activeView === "tasks" ||
+  const isNonChatPage = activeView !== "chat";
+  const needsCloudSignIn =
     activeView === "ops" ||
     activeView === "data" ||
-    activeView === "assets" ||
     activeView === "accounts" ||
     activeView === "onboarding" ||
     activeView === "settings";
@@ -1004,7 +1003,7 @@ export function App() {
           )}
 
           {/* 当非对话页且左侧栏收起时，保留极简展开按钮 + 拖动条 */}
-          {isCloudPage && !leftOpen && (
+          {isNonChatPage && !leftOpen && (
             <div
               className={`titlebar-drag flex h-11 shrink-0 items-center gap-2 border-b border-border/60 bg-background px-3 ${
                 isWin ? "pr-[142px]" : ""
@@ -1023,7 +1022,7 @@ export function App() {
 
           <div className="flex min-h-0 flex-1">
             {/* 主视图路由 */}
-            {isCloudPage && !lumiAccount?.signedIn ? (
+            {needsCloudSignIn && !lumiAccount?.signedIn ? (
               <main className="flex flex-1 items-center justify-center bg-background p-8">
                 <div className="soft-card flex flex-col items-center border border-border px-10 py-8 text-center">
                   <LumiLogo size="md" />
@@ -1116,15 +1115,19 @@ export function App() {
               <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
                 <WebTasksView
                   identity={null}
-                  role={cloudRole}
+                  role={"owner" as const}
                   userEmail={lumiAccount?.user?.email ?? null}
-                  workspaceId={selectedCloudWsId}
-                  onOpenConversation={() => setActiveView("chat")}
-                  onStartChat={jumpToChatWithPrompt}
-                  onOpenNotificationSettings={() => {
-                    setSettingsInitialTab("notifications");
-                    setActiveView("settings");
+                  workspaceId={selectedWsId}
+                  onOpenConversation={(sessionId) => {
+                    if (selectedWsId && sessionId) {
+                      void selectSession(selectedWsId, sessionId);
+                    }
+                    setActiveView("chat");
                   }}
+                  onConversationsChanged={() => {
+                    if (selectedWsId) void refreshWorkspaceContext(selectedWsId);
+                  }}
+                  onOpenNotificationSettings={() => setShowSettingsModal(true)}
                   onToast={showToast}
                 />
               </main>
@@ -1745,7 +1748,7 @@ export function App() {
             )}
 
             {/* 右侧「产物」面板（1:1 还原截图） */}
-            {rightOpen && !isCloudPage && (
+            {rightOpen && !isNonChatPage && (
               <InspectorPane
                 workspace={selectedWorkspace}
                 mediaItems={mediaItems}

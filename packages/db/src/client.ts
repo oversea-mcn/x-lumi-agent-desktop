@@ -111,16 +111,68 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
   prompt TEXT NOT NULL,
   interval_minutes INTEGER NOT NULL DEFAULT 1440,
   enabled INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'pending',
+  schedule_json TEXT,
+  session_mode TEXT NOT NULL DEFAULT 'isolated',
+  overlap_policy TEXT NOT NULL DEFAULT 'skip',
+  delivery_policy_json TEXT,
+  conversation_id TEXT,
   last_run_at INTEGER,
   next_run_at INTEGER,
   last_run_id TEXT,
   last_status TEXT,
   last_summary TEXT,
+  last_error TEXT,
+  finished_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON scheduled_tasks(workspace_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS scheduled_task_runs (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  trigger_source TEXT NOT NULL DEFAULT 'schedule',
+  scheduled_for INTEGER,
+  status TEXT NOT NULL,
+  session_id TEXT,
+  agent_run_id TEXT,
+  summary TEXT,
+  error TEXT,
+  duration_ms INTEGER,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_runs_task ON scheduled_task_runs(task_id, started_at DESC);
 `;
+
+function ensureScheduledTaskColumns(sqlite: DatabaseSync): void {
+  const existing = new Set(
+    (
+      sqlite.prepare("PRAGMA table_info(scheduled_tasks)").all() as unknown as Array<{
+        name: string;
+      }>
+    ).map((r) => r.name),
+  );
+  const additions: Array<[string, string]> = [
+    ["status", "TEXT NOT NULL DEFAULT 'pending'"],
+    ["schedule_json", "TEXT"],
+    ["session_mode", "TEXT NOT NULL DEFAULT 'isolated'"],
+    ["overlap_policy", "TEXT NOT NULL DEFAULT 'skip'"],
+    ["delivery_policy_json", "TEXT"],
+    ["conversation_id", "TEXT"],
+    ["last_error", "TEXT"],
+    ["finished_at", "INTEGER"],
+  ];
+  for (const [col, def] of additions) {
+    if (!existing.has(col)) {
+      sqlite.exec(`ALTER TABLE scheduled_tasks ADD COLUMN ${col} ${def};`);
+    }
+  }
+}
 
 export function openDatabase(dbPath: string): DatabaseHandle {
   if (dbPath !== ":memory:") {
@@ -131,6 +183,7 @@ export function openDatabase(dbPath: string): DatabaseHandle {
   sqlite.exec("PRAGMA foreign_keys = ON;");
   sqlite.exec("PRAGMA busy_timeout = 5000;");
   sqlite.exec(BOOTSTRAP_SQL);
+  ensureScheduledTaskColumns(sqlite);
 
   return {
     sqlite,

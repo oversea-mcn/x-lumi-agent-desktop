@@ -7,17 +7,22 @@ import { IllegalTransition } from "@lumi-desktop/approvals";
 import {
   createApproval,
   createKnowledgeDoc,
+  createLocalTask,
   createScheduledTask,
   createSession,
   createWorkspace,
   deleteKnowledgeDoc,
+  deleteLocalTask,
   deleteScheduledTask,
   getApproval,
+  getLocalTask,
   getRun,
   getSession,
   getWorkspace,
   listApprovals,
   listKnowledgeDocs,
+  listLocalTaskRuns,
+  listLocalTasks,
   listMessages,
   listProviderConfigs,
   listRunEvents,
@@ -28,6 +33,7 @@ import {
   OptimisticLockError,
   transitionApproval,
   updateKnowledgeDoc,
+  updateLocalTask,
   updateScheduledTask,
   updateWorkspace,
   upsertProviderConfig,
@@ -60,10 +66,22 @@ import { cors } from "hono/cors";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import { type ApprovalExecutor, LumiPathApprovalExecutor } from "./approval-executor.ts";
+import {
+  computeNextRunTimestamps,
+  formatLocalScheduleLabel,
+  type LocalTaskSchedule,
+} from "./local-schedule.ts";
 import { LumiCloudAccountStore } from "./lumi-cloud.ts";
 import { RunManager } from "./run-manager.ts";
 import { InMemorySecretStore } from "./secrets.ts";
-import { LocalTaskScheduler } from "./task-scheduler.ts";
+import {
+  deriveIntervalMinutes,
+  LocalTaskScheduler,
+  parseStoredSchedule,
+  resolveScheduleInput,
+  toTaskItemDto,
+  toTaskRunItemDto,
+} from "./task-scheduler.ts";
 
 export interface DaemonAppOptions {
   sqlite: DatabaseSync;
@@ -604,6 +622,271 @@ export function createDaemonApp(options: DaemonAppOptions) {
     } catch (err) {
       return c.json({ error: (err as Error).message }, 409);
     }
+  });
+
+  // ── 完整本地定时任务接口（100% SQLite + 本机调度器，不走云端） ──
+  const localScheduleSchema = z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("once"), runAt: z.string().min(1), label: z.string().optional() }),
+    z.object({
+      kind: z.literal("interval"),
+      everySec: z.number().int().min(60),
+      label: z.string().optional(),
+    }),
+    z.object({
+      kind: z.literal("cron"),
+      expr: z.string().min(1),
+      timezone: z.string().optional(),
+      label: z.string().optional(),
+    }),
+  ]);
+
+  app.post("/api/local-tasks/preview-schedule", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      schedule?: LocalTaskSchedule | null;
+      scheduleText?: string | null;
+      timezone?: string;
+      count?: number;
+    };
+    const resolved = resolveScheduleInput(body);
+    if (!resolved) {
+      return c.json({ schedule: null, label: null, nextRuns: [] });
+    }
+    const count = Math.min(Math.max(Number(body.count ?? 5), 1), 10);
+    const nextRuns = computeNextRunTimestamps(resolved, Date.now(), count).map((ms) =>
+      new Date(ms).toISOString(),
+    );
+    return c.json({
+      schedule: resolved,
+      label: resolved.label ?? formatLocalScheduleLabel(resolved),
+      nextRuns,
+    });
+  });
+
+  app.get("/api/workspaces/:id/local-tasks", (c) => {
+    const wsId = c.req.param("id");
+    const statusFilter = c.req.query("status");
+    let rows = listLocalTasks(sqlite, wsId);
+    if (statusFilter) {
+      rows = rows.filter((r) => r.status === statusFilter);
+    }
+    return c.json({
+      items: rows.map((r) => toTaskItemDto(r, taskScheduler.isRunning(r.id))),
+    });
+  });
+
+  app.post("/api/workspaces/:id/local-tasks", async (c) => {
+    const ws = getWorkspace(sqlite, c.req.param("id"));
+    if (!ws) return c.json({ error: "找不到本地工作区" }, 404);
+    const raw = (await c.req.json().catch(() => ({}))) as {
+      title?: string;
+      prompt?: string;
+      spec?: { kind?: string; prompt?: string };
+      schedule?: LocalTaskSchedule | null;
+      scheduleText?: string | null;
+      timezone?: string;
+      sessionMode?: "isolated" | "shared";
+      overlapPolicy?: "skip" | "allow";
+      deliveryPolicy?: Record<string, unknown>;
+      autoWake?: boolean;
+    };
+
+    const prompt = (raw.spec?.prompt ?? raw.prompt ?? "").trim();
+    if (!prompt) {
+      return c.json({ error: "任务内容不能为空" }, 400);
+    }
+    const title = (raw.title?.trim() || prompt.replace(/\s+/g, " ").slice(0, 36)).trim();
+    let schedule: LocalTaskSchedule | null = null;
+    if (raw.schedule) {
+      const checked = localScheduleSchema.safeParse(raw.schedule);
+      if (!checked.success) return c.json({ error: "定时规则格式不正确" }, 400);
+      schedule = resolveScheduleInput({ schedule: checked.data, timezone: raw.timezone });
+    } else if (raw.scheduleText?.trim()) {
+      schedule = resolveScheduleInput({ scheduleText: raw.scheduleText, timezone: raw.timezone });
+    }
+
+    const now = Date.now();
+    const nextRunAt = schedule ? (computeNextRunTimestamps(schedule, now, 1)[0] ?? null) : null;
+    const created = createLocalTask(sqlite, {
+      id: makeId("tsk"),
+      workspaceId: ws.id,
+      name: title,
+      prompt,
+      intervalMinutes: deriveIntervalMinutes(schedule),
+      enabled: true,
+      status: "pending",
+      scheduleJson: schedule ? JSON.stringify(schedule) : null,
+      sessionMode:
+        raw.sessionMode === "shared" || raw.sessionMode === ("thread" as string)
+          ? "shared"
+          : "isolated",
+      overlapPolicy:
+        raw.overlapPolicy === "allow" || raw.overlapPolicy === ("queue" as string)
+          ? "allow"
+          : "skip",
+      deliveryPolicyJson: raw.deliveryPolicy ? JSON.stringify(raw.deliveryPolicy) : null,
+      nextRunAt,
+    });
+
+    if (raw.autoWake || !schedule) {
+      const trig = taskScheduler.triggerTaskDetailed(created.id, "manual");
+      if (trig.task) {
+        return c.json(toTaskItemDto(trig.task, taskScheduler.isRunning(trig.task.id)), 201);
+      }
+    }
+
+    return c.json(toTaskItemDto(created, taskScheduler.isRunning(created.id)), 201);
+  });
+
+  app.get("/api/local-tasks/:id", (c) => {
+    const rec = getLocalTask(sqlite, c.req.param("id"));
+    if (!rec) return c.json({ error: "找不到定时任务" }, 404);
+    return c.json(toTaskItemDto(rec, taskScheduler.isRunning(rec.id)));
+  });
+
+  app.patch("/api/local-tasks/:id", async (c) => {
+    const rec = getLocalTask(sqlite, c.req.param("id"));
+    if (!rec) return c.json({ error: "找不到定时任务" }, 404);
+    const raw = (await c.req.json().catch(() => ({}))) as {
+      title?: string;
+      prompt?: string;
+      spec?: { kind?: string; prompt?: string };
+      schedule?: LocalTaskSchedule | null;
+      scheduleText?: string | null;
+      timezone?: string;
+      sessionMode?: "isolated" | "shared";
+      overlapPolicy?: "skip" | "allow";
+      deliveryPolicy?: Record<string, unknown>;
+    };
+
+    const nextPrompt = (raw.spec?.prompt ?? raw.prompt ?? rec.prompt).trim();
+    const nextTitle = (raw.title?.trim() || rec.name).trim();
+    let scheduleJson = rec.scheduleJson;
+    let intervalMinutes = rec.intervalMinutes;
+    let nextRunAt = rec.nextRunAt;
+
+    if (raw.schedule !== undefined || raw.scheduleText !== undefined) {
+      let schedule: LocalTaskSchedule | null = null;
+      if (raw.schedule) {
+        const checked = localScheduleSchema.safeParse(raw.schedule);
+        if (!checked.success) return c.json({ error: "定时规则格式不正确" }, 400);
+        schedule = resolveScheduleInput({ schedule: checked.data, timezone: raw.timezone });
+      } else if (raw.scheduleText?.trim()) {
+        schedule = resolveScheduleInput({ scheduleText: raw.scheduleText, timezone: raw.timezone });
+      }
+      scheduleJson = schedule ? JSON.stringify(schedule) : null;
+      intervalMinutes = deriveIntervalMinutes(schedule);
+      nextRunAt =
+        rec.enabled && schedule
+          ? (computeNextRunTimestamps(schedule, Date.now(), 1)[0] ?? null)
+          : null;
+    }
+
+    const updated = updateLocalTask(sqlite, rec.id, {
+      name: nextTitle,
+      prompt: nextPrompt,
+      scheduleJson,
+      intervalMinutes,
+      sessionMode:
+        raw.sessionMode !== undefined
+          ? raw.sessionMode === "shared" || raw.sessionMode === ("thread" as string)
+            ? "shared"
+            : "isolated"
+          : rec.sessionMode,
+      overlapPolicy:
+        raw.overlapPolicy !== undefined
+          ? raw.overlapPolicy === "allow" || raw.overlapPolicy === ("queue" as string)
+            ? "allow"
+            : "skip"
+          : rec.overlapPolicy,
+      deliveryPolicyJson:
+        raw.deliveryPolicy !== undefined
+          ? JSON.stringify(raw.deliveryPolicy)
+          : rec.deliveryPolicyJson,
+      nextRunAt,
+    });
+    return c.json(toTaskItemDto(updated, taskScheduler.isRunning(updated.id)));
+  });
+
+  app.post("/api/local-tasks/:id/pause", (c) => {
+    const rec = getLocalTask(sqlite, c.req.param("id"));
+    if (!rec) return c.json({ error: "找不到定时任务" }, 404);
+    const updated = updateLocalTask(sqlite, rec.id, {
+      enabled: false,
+      status: "paused",
+      nextRunAt: null,
+    });
+    return c.json(toTaskItemDto(updated, taskScheduler.isRunning(updated.id)));
+  });
+
+  app.post("/api/local-tasks/:id/resume", (c) => {
+    const rec = getLocalTask(sqlite, c.req.param("id"));
+    if (!rec) return c.json({ error: "找不到定时任务" }, 404);
+    const schedule = parseStoredSchedule(rec);
+    const nextRunAt = schedule
+      ? (computeNextRunTimestamps(schedule, Date.now(), 1)[0] ?? null)
+      : null;
+    const updated = updateLocalTask(sqlite, rec.id, {
+      enabled: true,
+      status: "pending",
+      lastError: null,
+      nextRunAt,
+    });
+    return c.json(toTaskItemDto(updated, taskScheduler.isRunning(updated.id)));
+  });
+
+  app.post("/api/local-tasks/:id/run-now", (c) => {
+    const res = taskScheduler.triggerTaskDetailed(c.req.param("id"), "manual");
+    if (res.reason === "not_found") return c.json({ error: "找不到定时任务" }, 404);
+    return c.json({
+      executed: res.executed,
+      reason: res.reason,
+      task: res.task ? toTaskItemDto(res.task, taskScheduler.isRunning(res.task.id)) : null,
+      run: res.run ? toTaskRunItemDto(res.run) : null,
+    });
+  });
+
+  app.post("/api/local-tasks/:id/wake", (c) => {
+    const res = taskScheduler.triggerTaskDetailed(c.req.param("id"), "manual");
+    if (res.reason === "not_found") return c.json({ error: "找不到定时任务" }, 404);
+    return c.json({
+      executed: res.executed,
+      reason: res.reason,
+      task: res.task ? toTaskItemDto(res.task, taskScheduler.isRunning(res.task.id)) : null,
+      run: res.run ? toTaskRunItemDto(res.run) : null,
+    });
+  });
+
+  app.post("/api/local-tasks/:id/cancel", (c) => {
+    const rec = getLocalTask(sqlite, c.req.param("id"));
+    if (!rec) return c.json({ error: "找不到定时任务" }, 404);
+    const updated = updateLocalTask(sqlite, rec.id, {
+      enabled: false,
+      status: "canceled",
+      nextRunAt: null,
+      finishedAt: Date.now(),
+    });
+    return c.json(toTaskItemDto(updated, false));
+  });
+
+  app.delete("/api/local-tasks/:id", (c) => {
+    return c.json({ ok: deleteLocalTask(sqlite, c.req.param("id")) });
+  });
+
+  app.get("/api/local-tasks/:id/runs", (c) => {
+    const limit = Number(c.req.query("limit") ?? 50);
+    const runs = listLocalTaskRuns(sqlite, c.req.param("id"), Number.isFinite(limit) ? limit : 50);
+    return c.json({ items: runs.map(toTaskRunItemDto) });
+  });
+
+  app.post("/api/local-task-runs/:runId/retry", (c) => {
+    const res = taskScheduler.retryTaskRun(c.req.param("runId"));
+    if (res.reason === "not_found") return c.json({ error: "找不到运行记录" }, 404);
+    return c.json({
+      executed: res.executed,
+      reason: res.reason,
+      task: res.task ? toTaskItemDto(res.task, taskScheduler.isRunning(res.task.id)) : null,
+      run: res.run ? toTaskRunItemDto(res.run) : null,
+    });
   });
 
   // 会话与消息
