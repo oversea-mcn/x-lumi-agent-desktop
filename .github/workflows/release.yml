@@ -95,7 +95,7 @@ jobs:
   build:
     name: Build (${{ matrix.label }})
     needs: verify
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.key == 'macos' && (vars.MACOS_RUNNER || 'macos-15') || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -103,7 +103,7 @@ jobs:
         include:
           - key: macos
             label: macOS (arm64 + x64)
-            os: warp-macos-26-arm64-6x
+            os: macos-15
             platform_flag: --mac
             artifact_name: lumi-desktop-macos
           - key: windows
