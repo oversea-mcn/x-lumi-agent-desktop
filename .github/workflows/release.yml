@@ -95,7 +95,7 @@ jobs:
   build:
     name: Build (${{ matrix.label }})
     needs: verify
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.key == 'macos' && (vars.MACOS_RUNNER || 'macos-15') || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -103,7 +103,7 @@ jobs:
         include:
           - key: macos
             label: macOS (arm64 + x64)
-            os: macos-26
+            os: macos-15
             platform_flag: --mac
             artifact_name: lumi-desktop-macos
           - key: windows
@@ -218,8 +218,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        working-directory: release-assets
         run: |
+          mkdir -p release-assets
+          cd release-assets
           shopt -s nullglob
           files=( *.dmg *.zip *.exe *.AppImage )
           if [ ${#files[@]} -eq 0 ]; then
