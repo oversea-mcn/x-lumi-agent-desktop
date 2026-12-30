@@ -28,6 +28,16 @@ describe("model-router", () => {
 
     const google = buildPiModel({ provider: "google", modelId: "gemini-2.5-flash" });
     expect(google.api).toBe("google-generative-ai");
+
+    const cloudProxied = buildPiModel({
+      provider: "openrouter",
+      modelId: "deepseek/deepseek-v4.1-flash-1214",
+      wireApi: "anthropic-messages",
+      baseUrl: "http://127.0.0.1:18710/llm/cloud/ws_1",
+    });
+    expect(cloudProxied.api).toBe("anthropic-messages");
+    expect(cloudProxied.baseUrl).toBe("http://127.0.0.1:18710/llm/cloud/ws_1");
+    expect(cloudProxied.compat).toBeUndefined();
   });
 
   it.each<[ByokProviderId, string, string]>([

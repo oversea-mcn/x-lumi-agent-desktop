@@ -25,6 +25,7 @@ vi.mock("electron-updater", () => ({
 import {
   buildGitHubReleaseUrl,
   isMacUnsignedSignatureError,
+  isWindowsPortableBuild,
   normalizeReleaseNotes,
   parseGitHubRepoFromUpdateYml,
 } from "./updater.ts";
@@ -62,5 +63,15 @@ updaterCacheDirName: lumi-desktop-updater
       isMacUnsignedSignatureError("Could not get code signature for running application"),
     ).toBe(true);
     expect(isMacUnsignedSignatureError("net::ERR_CONNECTION_TIMED_OUT")).toBe(false);
+  });
+
+  it("detects Windows Portable builds via PORTABLE_EXECUTABLE_DIR", () => {
+    expect(isWindowsPortableBuild("win32", { PORTABLE_EXECUTABLE_DIR: "C:\\Tools\\Lumi" })).toBe(
+      true,
+    );
+    expect(isWindowsPortableBuild("win32", {})).toBe(false);
+    expect(isWindowsPortableBuild("darwin", { PORTABLE_EXECUTABLE_DIR: "/Applications" })).toBe(
+      false,
+    );
   });
 });

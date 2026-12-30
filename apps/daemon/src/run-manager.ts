@@ -19,7 +19,11 @@ import {
   updateSessionEngineKind,
   updateSessionExternalId,
 } from "@lumi-desktop/db";
-import type { LumiAgentEngine, McpHttpServerConfig } from "@lumi-desktop/engine-core";
+import type {
+  LumiAgentEngine,
+  McpHttpServerConfig,
+  SecretResolver,
+} from "@lumi-desktop/engine-core";
 import {
   type ApprovalKind,
   type EngineKind,
@@ -369,6 +373,35 @@ export class RunManager {
             .catch(() => undefined);
         }
 
+        // 登录 Lumi 且未填本机 OpenRouter Key 时，Lumi 内置运行时自动走云端模型代理（复用租户月度额度）
+        let effectiveModel = model;
+        let effectiveSecrets: SecretResolver = this.secrets;
+        if (
+          engineKind === "pi" &&
+          model.provider === "openrouter" &&
+          !this.secrets.hasProviderApiKey("openrouter") &&
+          this.lumiCloud?.isSignedIn() &&
+          this.mcpOptions
+        ) {
+          const cloudWsId = this.lumiCloud.resolveCloudWorkspaceIdForProxy(workspace.id);
+          if (cloudWsId) {
+            const proxyToken = this.mcpOptions.mcpAuthToken;
+            effectiveModel = {
+              ...model,
+              wireApi: "anthropic-messages",
+              baseUrl: `${this.mcpOptions.daemonSelfUrl}/llm/cloud/${encodeURIComponent(cloudWsId)}`,
+            };
+            effectiveSecrets = {
+              getProviderApiKey: (provider) => {
+                const local = this.secrets.getProviderApiKey(provider);
+                if (local) return local;
+                if (provider === "openrouter") return proxyToken;
+                return undefined;
+              },
+            };
+          }
+        }
+
         const result = await engine.runTurn({
           runId,
           workspaceId: workspace.id,
@@ -377,11 +410,11 @@ export class RunManager {
           extraMountDirs: workspace.extraMountDirs,
           prompt: input.prompt,
           history,
-          model,
+          model: effectiveModel,
           executionTarget: input.executionTarget,
           wslDistro: input.wslDistro,
           systemPrompt: `${DEFAULT_SYSTEM_PROMPT}\n\n当前品牌空间：${workspace.name}${workspace.brandTag ? `（${workspace.brandTag}）` : ""}\n本机素材目录：${workspace.rootDir}\n内置运营技能清单：${availableSkillsLine}${cloudContextSection}${skillInjectSection}`,
-          secrets: this.secrets,
+          secrets: effectiveSecrets,
           mcpServers: mcpServers.length > 0 ? mcpServers : undefined,
           externalSessionId,
           onExternalSessionId: (extId) => {

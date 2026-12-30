@@ -26,17 +26,19 @@ export const BYOK_PROVIDERS = [
 export type ByokProviderId = (typeof BYOK_PROVIDERS)[number];
 export const byokProviderSchema = z.enum(BYOK_PROVIDERS);
 
+export type WireApiKind =
+  | "openai-completions"
+  | "openai-responses"
+  | "anthropic-messages"
+  | "google-generative-ai";
+
 export interface ProviderPreset {
   id: ByokProviderId;
   label: string;
   requiresApiKey: boolean;
   defaultBaseUrl: string;
   defaultModel: string;
-  wireApi:
-    | "openai-completions"
-    | "openai-responses"
-    | "anthropic-messages"
-    | "google-generative-ai";
+  wireApi: WireApiKind;
 }
 
 export const PROVIDER_PRESETS: Record<ByokProviderId, ProviderPreset> = {
@@ -102,6 +104,7 @@ export interface ModelConfig {
   provider: ByokProviderId;
   modelId: string;
   baseUrl?: string;
+  wireApi?: WireApiKind;
   contextWindow?: number;
   maxTokens?: number;
 }
@@ -110,6 +113,9 @@ export const modelConfigSchema = z.object({
   provider: byokProviderSchema,
   modelId: z.string().trim().min(1).max(200),
   baseUrl: z.string().trim().url().optional(),
+  wireApi: z
+    .enum(["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"])
+    .optional(),
   contextWindow: z.number().int().positive().optional(),
   maxTokens: z.number().int().positive().optional(),
 });

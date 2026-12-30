@@ -70,7 +70,7 @@ interface WorkspaceSidebarProps {
   activeWorkspaceId: string | null;
   sessions: SessionDto[];
   selectedSessionId: string | null;
-  activeRunSessionId: string | null;
+  runningSessionIds: ReadonlySet<string>;
   sessionUnreadStatus: Record<string, "completed" | "failed">;
   accountEmail: string | null;
   onSelectSession: (wsId: string, sessionId: string) => void;
@@ -119,7 +119,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   activeWorkspaceId,
   sessions,
   selectedSessionId,
-  activeRunSessionId,
+  runningSessionIds,
   sessionUnreadStatus,
   accountEmail,
   onSelectSession,
@@ -193,7 +193,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   const renderSessionRow = (ses: SessionDto) => {
     const active = activeView === "chat" && ses.id === selectedSessionId;
-    const running = ses.id === activeRunSessionId;
+    const running = runningSessionIds.has(ses.id);
     const unread = sessionUnreadStatus[ses.id];
     const isEditing = editingSessionId === ses.id;
     const isPinned = Boolean(ses.pinnedAt);
@@ -317,6 +317,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       updateBannerDismissedVersion !== updateStatus.latestVersion &&
       (updateStatus.stage === "downloading" ||
         updateStatus.stage === "downloaded" ||
+        (updateStatus.stage === "available" && updateStatus.manualDownloadOnly) ||
         (updateStatus.stage === "error" && updateStatus.manualDownloadOnly)),
   );
 
@@ -592,7 +593,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               className="mt-2 flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
             >
               <ExternalLink className="size-3.5" />
-              <span>前往 GitHub 下载</span>
+              <span>前往下载</span>
             </button>
           )}
         </div>
@@ -733,6 +734,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     if (updateStatus?.stage === "downloaded") {
                       setProfileOpen(false);
                       onInstallUpdate();
+                    } else if (
+                      updateStatus?.manualDownloadOnly &&
+                      updateStatus.releaseUrl &&
+                      (updateStatus.stage === "available" || updateStatus.stage === "error")
+                    ) {
+                      setProfileOpen(false);
+                      onOpenUpdateReleaseUrl(updateStatus.releaseUrl);
                     } else {
                       onCheckForUpdates();
                     }
@@ -752,7 +760,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                           ? "检查更新中…"
                           : updateStatus?.stage === "downloading"
                             ? `下载更新 ${updateStatus.progress ?? 0}%`
-                            : "检查更新"}
+                            : updateStatus?.manualDownloadOnly &&
+                                (updateStatus.stage === "available" ||
+                                  updateStatus.stage === "error")
+                              ? "前往下载"
+                              : "检查更新"}
                     </span>
                   </span>
                   {updateStatus?.currentVersion && (

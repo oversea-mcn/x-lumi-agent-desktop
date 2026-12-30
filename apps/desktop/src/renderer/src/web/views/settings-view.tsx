@@ -1,5 +1,16 @@
 import type { EngineKind, SessionRuntimeState } from "@lumi-desktop/shared";
-import { Bell, Check, KeyRound, Plug, RefreshCw, Settings2, Trash2, Users } from "lucide-react";
+import {
+  Bell,
+  Check,
+  Download,
+  ExternalLink,
+  KeyRound,
+  Plug,
+  RefreshCw,
+  Settings2,
+  Trash2,
+  Users,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { TenantMembersCard } from "@/components/settings/tenant-members-card";
 import { WorkspaceDeliveryChannelsCard } from "@/components/settings/workspace-delivery-channels-card";
@@ -19,6 +30,7 @@ import {
 import { type Caller, DEV_AUTH, type Me, type TenantQuota, type Workspace } from "@/lib/api";
 import { formatQuotaCycleLabel, formatQuotaResetLabel, quotaDaysLeft } from "@/lib/quota";
 import { type ThemeMode, useUiStore } from "@/store/ui";
+import type { UpdateStatus } from "../../../../preload/index.ts";
 
 const ROLE_LABELS: Record<Me["role"], string> = {
   owner: "负责人",
@@ -59,6 +71,10 @@ export function SettingsView({
   onSignOut,
   onToast,
   onTenantSwitched,
+  updateStatus,
+  onCheckForUpdates,
+  onInstallUpdate,
+  onOpenUpdateReleaseUrl,
 }: {
   identity: Caller;
   me: Me;
@@ -84,6 +100,10 @@ export function SettingsView({
   onSignOut: () => void;
   onToast?: (msg: string) => void;
   onTenantSwitched?: () => void | Promise<void>;
+  updateStatus?: UpdateStatus | null;
+  onCheckForUpdates?: () => void;
+  onInstallUpdate?: () => void;
+  onOpenUpdateReleaseUrl?: (url: string) => void;
 }) {
   const theme = useUiStore((s) => s.theme);
   const setTheme = useUiStore((s) => s.setTheme);
@@ -501,6 +521,97 @@ export function SettingsView({
                   </div>
                 </CardContent>
               </Card>
+
+              {updateStatus && (
+                <Card className="rounded-xl border-border/80 shadow-sm">
+                  <CardHeader>
+                    <CardTitle>应用版本</CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-3 text-sm">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="font-mono font-medium text-foreground">
+                          v{updateStatus.currentVersion}
+                        </span>
+                        {updateStatus.stage === "checking" && (
+                          <span className="text-xs text-muted-foreground">检查中…</span>
+                        )}
+                        {updateStatus.stage === "downloading" && (
+                          <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                            下载中 {updateStatus.progress ?? 0}%
+                          </span>
+                        )}
+                        {updateStatus.stage === "downloaded" && updateStatus.latestVersion && (
+                          <Badge variant="ok">v{updateStatus.latestVersion} 已就绪</Badge>
+                        )}
+                        {updateStatus.stage === "available" && updateStatus.latestVersion && (
+                          <Badge variant="secondary">v{updateStatus.latestVersion} 可用</Badge>
+                        )}
+                        {updateStatus.stage === "up-to-date" && (
+                          <span className="text-xs text-muted-foreground">已是最新</span>
+                        )}
+                        {updateStatus.stage === "unsupported" && (
+                          <span className="text-xs text-muted-foreground">开发模式</span>
+                        )}
+                        {updateStatus.stage === "error" && (
+                          <span className="truncate text-xs text-[var(--status-err-fg)]">
+                            {updateStatus.error ?? "检查失败"}
+                          </span>
+                        )}
+                      </div>
+
+                      {updateStatus.stage === "downloaded" && onInstallUpdate ? (
+                        <Button size="sm" onClick={onInstallUpdate}>
+                          <Download className="size-3.5" />
+                          重启并更新
+                        </Button>
+                      ) : updateStatus.manualDownloadOnly &&
+                        updateStatus.releaseUrl &&
+                        (updateStatus.stage === "available" || updateStatus.stage === "error") &&
+                        onOpenUpdateReleaseUrl ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            if (updateStatus.releaseUrl) {
+                              onOpenUpdateReleaseUrl(updateStatus.releaseUrl);
+                            }
+                          }}
+                        >
+                          <ExternalLink className="size-3.5" />
+                          前往下载
+                        </Button>
+                      ) : onCheckForUpdates ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={
+                            updateStatus.stage === "checking" ||
+                            updateStatus.stage === "downloading"
+                          }
+                          onClick={onCheckForUpdates}
+                        >
+                          <RefreshCw
+                            className={`size-3.5 ${
+                              updateStatus.stage === "checking" ? "animate-spin" : ""
+                            }`}
+                          />
+                          检查更新
+                        </Button>
+                      ) : null}
+                    </div>
+
+                    {updateStatus.stage === "downloading" && (
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                        <div
+                          className="h-full rounded-full bg-primary transition-all"
+                          style={{ width: `${updateStatus.progress ?? 0}%` }}
+                        />
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              )}
 
               {canCreateWorkspace && activeWs && workspaces.length > 1 && (
                 <Card className="rounded-xl border-[var(--status-err-fg)]/25 shadow-sm">

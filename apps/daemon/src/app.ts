@@ -398,6 +398,58 @@ export function createDaemonApp(options: DaemonAppOptions) {
     return forwardCloudMcp(c, `workspaces/${wsId}/mcp/${target}`);
   });
 
+  // Lumi 内置运行时云端流式模型代理（校验本机进程内随机 Token，注入云端登录 Cookie 走租户额度）
+  const forwardCloudLlm = async (
+    c: {
+      req: {
+        raw: Request;
+        header: (name: string) => string | undefined;
+        arrayBuffer: () => Promise<ArrayBuffer>;
+      };
+      json: (data: unknown, status?: number) => Response;
+    },
+    apiPath: string,
+  ) => {
+    if (!verifyMcpToken(c.req.header("x-api-key") ?? c.req.header("x-lumi-mcp-token"))) {
+      return c.json({ error: "Unauthorized LLM proxy request" }, 401);
+    }
+    const body = await c.req.arrayBuffer();
+    const extraHeaders: Record<string, string> = {};
+    const accept = c.req.header("accept");
+    const anthropicVersion = c.req.header("anthropic-version");
+    const anthropicBeta = c.req.header("anthropic-beta");
+    const sessionId = c.req.header("x-session-id");
+    if (accept) extraHeaders.accept = accept;
+    if (anthropicVersion) extraHeaders["anthropic-version"] = anthropicVersion;
+    if (anthropicBeta) extraHeaders["anthropic-beta"] = anthropicBeta;
+    if (sessionId) extraHeaders["x-session-id"] = sessionId;
+
+    const res = await lumiCloud.proxyStream({
+      method: "POST",
+      apiPath,
+      body,
+      contentType: c.req.header("content-type") ?? "application/json",
+      extraHeaders,
+      signal: c.req.raw.signal,
+      connectTimeoutMs: 120_000,
+    });
+    const outHeaders: Record<string, string> = { "content-type": res.contentType };
+    if (res.contentType.includes("text/event-stream")) {
+      outHeaders["cache-control"] = "no-cache, no-transform";
+    }
+    return new Response(res.bodyStream, { status: res.status, headers: outHeaders });
+  };
+
+  app.post("/llm/cloud/:workspaceId/v1/messages", async (c) => {
+    const wsId = encodeURIComponent(c.req.param("workspaceId"));
+    return forwardCloudLlm(c, `workspaces/${wsId}/llm/v1/messages`);
+  });
+
+  app.post("/llm/cloud/:workspaceId/v1/messages/count_tokens", async (c) => {
+    const wsId = encodeURIComponent(c.req.param("workspaceId"));
+    return forwardCloudLlm(c, `workspaces/${wsId}/llm/v1/messages/count_tokens`);
+  });
+
   const isWslGuest = process.platform === "linux" && Boolean(process.env.WSL_DISTRO_NAME);
   let cachedHealthCaps: {
     at: number;
@@ -481,6 +533,12 @@ export function createDaemonApp(options: DaemonAppOptions) {
     const items = BYOK_PROVIDERS.map((id) => {
       const preset = PROVIDER_PRESETS[id];
       const saved = stored.get(id);
+      const hasLocalKey = secrets.hasProviderApiKey(id) || Boolean(saved?.hasApiKey);
+      const cloudManaged =
+        id === "openrouter" &&
+        !hasLocalKey &&
+        lumiCloud.isSignedIn() &&
+        Boolean(lumiCloud.resolveCloudWorkspaceIdForProxy(""));
       return {
         provider: id,
         label: preset.label,
@@ -488,7 +546,8 @@ export function createDaemonApp(options: DaemonAppOptions) {
         wireApi: preset.wireApi,
         baseUrl: saved?.baseUrl ?? preset.defaultBaseUrl,
         defaultModel: saved?.defaultModel ?? preset.defaultModel,
-        hasApiKey: secrets.hasProviderApiKey(id) || Boolean(saved?.hasApiKey),
+        hasApiKey: hasLocalKey || cloudManaged,
+        cloudManaged,
       };
     });
     return c.json({

@@ -27,6 +27,14 @@ export interface UpdateStatus {
 
 const INITIAL_CHECK_DELAY_MS = 8_000;
 const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
+export const DOWNLOAD_PAGE_URL = "https://download.solomcn.com";
+
+export function isWindowsPortableBuild(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return platform === "win32" && Boolean(env.PORTABLE_EXECUTABLE_DIR);
+}
 
 export function normalizeReleaseNotes(raw: UpdateInfo["releaseNotes"]): string | null {
   if (!raw) return null;
@@ -99,19 +107,25 @@ export class DesktopAutoUpdater {
   private initialized = false;
   private readonly onBeforeQuitInstall: () => void;
   private readonly repoSlug?: string;
+  private readonly isPortable: boolean;
 
-  constructor(opts: { onBeforeQuitInstall: () => void; repoSlug?: string }) {
+  constructor(opts: {
+    onBeforeQuitInstall: () => void;
+    repoSlug?: string;
+    isPortable?: boolean;
+  }) {
     this.onBeforeQuitInstall = opts.onBeforeQuitInstall;
     this.repoSlug = opts.repoSlug ?? readPackagedRepoSlug();
+    this.isPortable = opts.isPortable ?? isWindowsPortableBuild();
     this.status = {
       stage: app.isPackaged ? "idle" : "unsupported",
       currentVersion: app.getVersion(),
       latestVersion: null,
       progress: null,
       releaseNotes: null,
-      releaseUrl: buildGitHubReleaseUrl(this.repoSlug, null),
+      releaseUrl: buildGitHubReleaseUrl(this.repoSlug, null) ?? DOWNLOAD_PAGE_URL,
       error: null,
-      manualDownloadOnly: false,
+      manualDownloadOnly: this.isPortable,
       checkedAt: null,
     };
   }
@@ -139,15 +153,15 @@ export class DesktopAutoUpdater {
       return;
     }
 
-    autoUpdater.autoDownload = true;
-    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.autoDownload = !this.isPortable;
+    autoUpdater.autoInstallOnAppQuit = !this.isPortable;
     autoUpdater.allowPrerelease = this.status.currentVersion.includes("-");
 
     autoUpdater.on("checking-for-update", () => {
       this.setStatus({
         stage: "checking",
         error: null,
-        manualDownloadOnly: false,
+        manualDownloadOnly: this.isPortable,
       });
     });
 
@@ -155,11 +169,11 @@ export class DesktopAutoUpdater {
       this.setStatus({
         stage: "available",
         latestVersion: info.version,
-        progress: 0,
+        progress: this.isPortable ? null : 0,
         releaseNotes: normalizeReleaseNotes(info.releaseNotes),
-        releaseUrl: buildGitHubReleaseUrl(this.repoSlug, info.version),
+        releaseUrl: buildGitHubReleaseUrl(this.repoSlug, info.version) ?? DOWNLOAD_PAGE_URL,
         error: null,
-        manualDownloadOnly: false,
+        manualDownloadOnly: this.isPortable,
         checkedAt: Date.now(),
       });
     });
@@ -170,7 +184,7 @@ export class DesktopAutoUpdater {
         latestVersion: info.version ?? this.status.currentVersion,
         progress: null,
         error: null,
-        manualDownloadOnly: false,
+        manualDownloadOnly: this.isPortable,
         checkedAt: Date.now(),
       });
     });
@@ -192,7 +206,7 @@ export class DesktopAutoUpdater {
         latestVersion: info.version,
         progress: 100,
         releaseNotes: normalizeReleaseNotes(info.releaseNotes),
-        releaseUrl: buildGitHubReleaseUrl(this.repoSlug, info.version),
+        releaseUrl: buildGitHubReleaseUrl(this.repoSlug, info.version) ?? DOWNLOAD_PAGE_URL,
         error: null,
         manualDownloadOnly: false,
         checkedAt: Date.now(),
@@ -205,11 +219,10 @@ export class DesktopAutoUpdater {
       this.setStatus({
         stage: "error",
         progress: null,
-        error: isMacSig
-          ? "当前开源版本未配置 Apple 签名证书，请直接下载新安装包覆盖安装"
-          : "检查更新失败，请稍后重试",
-        manualDownloadOnly: isMacSig,
-        releaseUrl: buildGitHubReleaseUrl(this.repoSlug, this.status.latestVersion),
+        error: isMacSig ? "请下载新安装包覆盖安装" : "检查更新失败，请稍后重试",
+        manualDownloadOnly: isMacSig || this.isPortable,
+        releaseUrl:
+          buildGitHubReleaseUrl(this.repoSlug, this.status.latestVersion) ?? DOWNLOAD_PAGE_URL,
         checkedAt: Date.now(),
       });
     });
@@ -243,10 +256,10 @@ export class DesktopAutoUpdater {
       this.setStatus({
         stage: "error",
         progress: null,
-        error: isMacSig
-          ? "当前开源版本未配置 Apple 签名证书，请直接下载新安装包覆盖安装"
-          : "检查更新失败，请稍后重试",
-        manualDownloadOnly: isMacSig,
+        error: isMacSig ? "请下载新安装包覆盖安装" : "检查更新失败，请稍后重试",
+        manualDownloadOnly: isMacSig || this.isPortable,
+        releaseUrl:
+          buildGitHubReleaseUrl(this.repoSlug, this.status.latestVersion) ?? DOWNLOAD_PAGE_URL,
         checkedAt: Date.now(),
       });
     }
@@ -254,7 +267,7 @@ export class DesktopAutoUpdater {
   }
 
   async downloadUpdate(): Promise<UpdateStatus> {
-    if (!app.isPackaged) return this.getStatus();
+    if (!app.isPackaged || this.isPortable) return this.getStatus();
     try {
       await autoUpdater.downloadUpdate();
     } catch (err) {
@@ -271,6 +284,9 @@ export class DesktopAutoUpdater {
   quitAndInstall(): { ok: boolean; error?: string } {
     if (!app.isPackaged) {
       return { ok: false, error: "开发模式不支持安装更新" };
+    }
+    if (this.isPortable) {
+      return { ok: false, error: "便携版请下载新版本替换" };
     }
     if (this.status.stage !== "downloaded") {
       return { ok: false, error: "更新包尚未下载完成" };

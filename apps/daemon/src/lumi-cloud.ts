@@ -115,6 +115,13 @@ export class LumiCloudAccountStore {
     return Boolean(this.cookieHeader && this.user);
   }
 
+  /** 为云端代理选择有效的云端工作区 ID（本机独占工作区自动回落到租户首个云端空间）。 */
+  resolveCloudWorkspaceIdForProxy(workspaceId: string): string | null {
+    if (!this.isSignedIn()) return null;
+    if (this.workspaces.some((w) => w.id === workspaceId)) return workspaceId;
+    return this.workspaces[0]?.id ?? null;
+  }
+
   getSnapshot(): LumiCloudAccountSnapshot {
     return {
       signedIn: Boolean(this.cookieHeader && this.user),
@@ -175,7 +182,10 @@ export class LumiCloudAccountStore {
           low === "mcp-session-id" ||
           low === "last-event-id" ||
           low === "accept" ||
-          low === "mcp-protocol-version"
+          low === "mcp-protocol-version" ||
+          low === "anthropic-version" ||
+          low === "anthropic-beta" ||
+          low === "x-session-id"
         ) {
           headers[low] = v;
         }
@@ -228,6 +238,7 @@ export class LumiCloudAccountStore {
     contentType?: string | null;
     extraHeaders?: Record<string, string>;
     signal?: AbortSignal;
+    connectTimeoutMs?: number;
   }): Promise<{
     status: number;
     contentType: string;
@@ -278,7 +289,10 @@ export class LumiCloudAccountStore {
           low === "mcp-session-id" ||
           low === "last-event-id" ||
           low === "accept" ||
-          low === "mcp-protocol-version"
+          low === "mcp-protocol-version" ||
+          low === "anthropic-version" ||
+          low === "anthropic-beta" ||
+          low === "x-session-id"
         ) {
           headers[low] = v;
         }
@@ -293,8 +307,8 @@ export class LumiCloudAccountStore {
 
     const connectAbort = new AbortController();
     const connectTimer = setTimeout(
-      () => connectAbort.abort(new Error("MCP 上游响应超时")),
-      25_000,
+      () => connectAbort.abort(new Error("云端代理上游响应超时")),
+      input.connectTimeoutMs ?? 25_000,
     );
     const onClientAbort = () => connectAbort.abort(input.signal?.reason);
     input.signal?.addEventListener("abort", onClientAbort, { once: true });

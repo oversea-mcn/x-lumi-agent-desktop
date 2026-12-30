@@ -483,4 +483,143 @@ describe("daemon HTTP + SSE contract", () => {
       db.close();
     }
   });
+
+  it("auto-routes Lumi built-in (pi) OpenRouter calls through cloud LLM proxy when signed in without local key", async () => {
+    const wsDir = mkdtempSync(join(tmpdir(), "lumi-cloud-llm-"));
+    temps.push(wsDir);
+
+    let capturedModel: {
+      provider: string;
+      modelId: string;
+      wireApi?: string;
+      baseUrl?: string;
+    } | null = null;
+    let capturedApiKey: string | undefined;
+
+    const fakePiEngine: LumiAgentEngine = {
+      kind: "pi",
+      async runTurn(req) {
+        capturedModel = req.model;
+        capturedApiKey = req.secrets.getProviderApiKey("openrouter");
+        return { assistantText: "ok", status: "completed" };
+      },
+      async cancel() {},
+    };
+
+    const proxyStreamCalls: Array<{
+      apiPath: string;
+      extraHeaders?: Record<string, string>;
+    }> = [];
+    const fakeLumiCloud = {
+      isSignedIn: () => true,
+      getSnapshot: () => ({
+        signedIn: true,
+        siteOrigin: "https://www.solomcn.com",
+        user: {
+          userId: "usr_1",
+          email: "ops@example.com",
+          tenantId: "ten_1",
+          tenantName: "Demo",
+          role: "owner",
+        },
+        workspaces: [{ id: "ws_cloud_1", name: "Brand A" }],
+        connections: [],
+        syncedAt: Date.now(),
+        syncError: null,
+      }),
+      resolveCloudWorkspaceIdForProxy: () => "ws_cloud_1",
+      fetchWorkspaceCloudMcpCapabilities: async () => ({
+        cloudMcpSupported: false,
+        hasMetaAds: false,
+        hasTiktokAds: false,
+        customSlugs: [],
+      }),
+      fetchWorkspaceKnowledge: async () => [],
+      fetchWorkspaceConnections: async () => [],
+      fetchWorkspaceCustomSkills: async () => [],
+      proxyStream: async (input: { apiPath: string; extraHeaders?: Record<string, string> }) => {
+        proxyStreamCalls.push({ apiPath: input.apiPath, extraHeaders: input.extraHeaders });
+        const chunk = new TextEncoder().encode("event: message_start\ndata: {}\n\n");
+        return {
+          status: 200,
+          contentType: "text/event-stream",
+          bodyStream: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(chunk);
+              controller.close();
+            },
+          }),
+        };
+      },
+    };
+
+    const db = openDatabase(":memory:");
+    try {
+      const { app } = createDaemonApp({
+        sqlite: db.sqlite,
+        piEngine: fakePiEngine,
+        lumiCloud: fakeLumiCloud as unknown as Parameters<typeof createDaemonApp>[0]["lumiCloud"],
+        daemonSelfUrl: "http://127.0.0.1:18710",
+        mcpAuthToken: "loopback_secret_tok",
+      });
+
+      // 未填本机 Key 时，/api/providers 应标识 openrouter 已通过云端托管就绪
+      const providersRes = await app.request("/api/providers");
+      const providersJson = (await providersRes.json()) as {
+        providers: Array<{ provider: string; hasApiKey: boolean; cloudManaged?: boolean }>;
+      };
+      const or = providersJson.providers.find((p) => p.provider === "openrouter");
+      expect(or?.hasApiKey).toBe(true);
+      expect(or?.cloudManaged).toBe(true);
+
+      const createWs = await app.request("/api/workspaces", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Brand A", rootDir: wsDir }),
+      });
+      const { defaultSession } = (await createWs.json()) as { defaultSession: { id: string } };
+
+      const turnRes = await app.request(`/api/sessions/${defaultSession.id}/turns`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "hello" }),
+      });
+      expect(turnRes.status).toBe(202);
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(capturedModel).toMatchObject({
+        provider: "openrouter",
+        wireApi: "anthropic-messages",
+        baseUrl: "http://127.0.0.1:18710/llm/cloud/ws_cloud_1",
+      });
+      expect(capturedApiKey).toBe("loopback_secret_tok");
+
+      // 本地模型代理路由：无有效 token 拒绝 401，带有效 x-api-key 流式透传到云端
+      const denied = await app.request("/llm/cloud/ws_cloud_1/v1/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(denied.status).toBe(401);
+
+      const proxied = await app.request("/llm/cloud/ws_cloud_1/v1/messages", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": "loopback_secret_tok",
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({ model: "deepseek/deepseek-v4.1-flash-1214", stream: true }),
+      });
+      expect(proxied.status).toBe(200);
+      expect(proxied.headers.get("content-type")).toBe("text/event-stream");
+      expect(await proxied.text()).toContain("message_start");
+      expect(proxyStreamCalls[0]).toEqual({
+        apiPath: "workspaces/ws_cloud_1/llm/v1/messages",
+        extraHeaders: { "anthropic-version": "2023-06-01" },
+      });
+    } finally {
+      db.close();
+    }
+  });
 });

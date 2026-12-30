@@ -98,6 +98,18 @@ const INSPECTOR_OPEN_KEY = "lumi.inspector.open.v1";
 const LAST_RUNTIME_KEY = "lumi.last.runtime.v1";
 const MAX_QUEUED_PROMPTS = 3;
 
+interface SessionLiveRun {
+  runId: string;
+  startedAtMs: number;
+  engine: EngineKind;
+  streamingText: string;
+  streamingThinking: string;
+  toolTraces: LiveToolTrace[];
+}
+
+const EMPTY_TOOL_TRACES: LiveToolTrace[] = [];
+const EMPTY_QUEUED_PROMPTS: Array<{ id: string; text: string }> = [];
+
 interface SavedRuntimePreference {
   engineKind?: EngineKind;
   models?: Partial<Record<EngineKind, { model?: string; effort?: string }>>;
@@ -333,16 +345,12 @@ export function App() {
   const filePickerFallbackRef = useRef<HTMLInputElement | null>(null);
   const mentionItemsRef = useRef<MentionOption[]>([]);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const [activeRunId, setActiveRunId] = useState<string | null>(null);
-  const [activeRunStartedAtMs, setActiveRunStartedAtMs] = useState<number | undefined>(undefined);
-  const [activeRunSessionId, setActiveRunSessionId] = useState<string | null>(null);
-  const [activeRunEngine, setActiveRunEngine] = useState<EngineKind | null>(null);
-  const [queuedPrompts, setQueuedPrompts] = useState<Array<{ id: string; text: string }>>([]);
-  const queuedPromptsRef = useRef<Array<{ id: string; text: string }>>([]);
-  const [streamingText, setStreamingText] = useState("");
-  const [streamingThinking, setStreamingThinking] = useState("");
-  const [toolTraces, setToolTraces] = useState<LiveToolTrace[]>([]);
-  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [liveRunsBySession, setLiveRunsBySession] = useState<Record<string, SessionLiveRun>>({});
+  const [queuedPromptsBySession, setQueuedPromptsBySession] = useState<
+    Record<string, Array<{ id: string; text: string }>>
+  >({});
+  const queuedPromptsBySessionRef = useRef<Record<string, Array<{ id: string; text: string }>>>({});
+  const [actionNoticeBySession, setActionNoticeBySession] = useState<Record<string, string>>({});
 
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [settingsProvider, setSettingsProvider] = useState<ByokProviderId>("openrouter");
@@ -351,7 +359,94 @@ export function App() {
   const [settingsModel, setSettingsModel] = useState("");
   const [lumipathTokenDraft, setLumipathTokenDraft] = useState("");
 
-  const unsubRef = useRef<(() => void) | null>(null);
+  const unsubBySessionRef = useRef<Record<string, () => void>>({});
+  const pendingCancelBySessionRef = useRef<Record<string, boolean>>({});
+
+  const currentLiveRun = selectedSessionId ? (liveRunsBySession[selectedSessionId] ?? null) : null;
+  const activeRunId = currentLiveRun?.runId ?? null;
+  const activeRunStartedAtMs = currentLiveRun?.startedAtMs;
+  const activeRunEngine = currentLiveRun?.engine ?? null;
+  const streamingText = currentLiveRun?.streamingText ?? "";
+  const streamingThinking = currentLiveRun?.streamingThinking ?? "";
+  const toolTraces = currentLiveRun?.toolTraces ?? EMPTY_TOOL_TRACES;
+  const queuedPrompts = selectedSessionId
+    ? (queuedPromptsBySession[selectedSessionId] ?? EMPTY_QUEUED_PROMPTS)
+    : EMPTY_QUEUED_PROMPTS;
+  const actionNotice = selectedSessionId
+    ? (actionNoticeBySession[selectedSessionId] ?? null)
+    : null;
+  const hasAnyActiveRun = Object.keys(liveRunsBySession).length > 0;
+  const runningSessionIds = useMemo(
+    () => new Set(Object.keys(liveRunsBySession)),
+    [liveRunsBySession],
+  );
+
+  const setSessionActionNotice = useCallback((sessionId: string | null, notice: string | null) => {
+    if (!sessionId) return;
+    setActionNoticeBySession((prev) => {
+      if (!notice) {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      }
+      return { ...prev, [sessionId]: notice };
+    });
+  }, []);
+
+  const updateSessionQueuedPrompts = useCallback(
+    (
+      sessionId: string,
+      updater: (prev: Array<{ id: string; text: string }>) => Array<{ id: string; text: string }>,
+    ) => {
+      const current = queuedPromptsBySessionRef.current[sessionId] ?? [];
+      const nextList = updater(current);
+      if (nextList.length === 0) {
+        const nextMap = { ...queuedPromptsBySessionRef.current };
+        delete nextMap[sessionId];
+        queuedPromptsBySessionRef.current = nextMap;
+      } else {
+        queuedPromptsBySessionRef.current = {
+          ...queuedPromptsBySessionRef.current,
+          [sessionId]: nextList,
+        };
+      }
+      setQueuedPromptsBySession(queuedPromptsBySessionRef.current);
+    },
+    [],
+  );
+
+  const clearSessionLiveRun = useCallback((sessionId: string, matchRunId?: string) => {
+    setLiveRunsBySession((prev) => {
+      const existing = prev[sessionId];
+      if (!existing) return prev;
+      if (matchRunId && existing.runId !== matchRunId) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  }, []);
+
+  const clearAllLiveRuns = useCallback(() => {
+    for (const unsub of Object.values(unsubBySessionRef.current)) {
+      unsub();
+    }
+    unsubBySessionRef.current = {};
+    pendingCancelBySessionRef.current = {};
+    queuedPromptsBySessionRef.current = {};
+    setLiveRunsBySession({});
+    setQueuedPromptsBySession({});
+    setActionNoticeBySession({});
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const unsub of Object.values(unsubBySessionRef.current)) {
+        unsub();
+      }
+      unsubBySessionRef.current = {};
+    };
+  }, []);
 
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -386,16 +481,10 @@ export function App() {
   const resetChatEphemeralState = useCallback(() => {
     setInputText("");
     setAttachedMentions([]);
-    queuedPromptsRef.current = [];
-    setQueuedPrompts([]);
-    setActionNotice(null);
     setMentionOpen(false);
     setMentionMatch(null);
     setShowSkillPalette(false);
     setSkillActiveIdx(0);
-    setStreamingText("");
-    setStreamingThinking("");
-    setToolTraces([]);
   }, []);
 
   useEffect(() => {
@@ -421,6 +510,8 @@ export function App() {
     setUpdateStatus(st);
     if (st.stage === "up-to-date") {
       showToast(`已是最新版本 v${st.currentVersion}`);
+    } else if (st.stage === "available" && st.manualDownloadOnly && st.latestVersion) {
+      showToast(`发现新版本 v${st.latestVersion}，请前往下载`);
     } else if (st.stage === "unsupported") {
       showToast("开发模式下不执行自动更新");
     } else if (st.stage === "error" && st.error) {
@@ -431,8 +522,8 @@ export function App() {
   const handleInstallUpdate = async () => {
     const bridge = window.lumiDesktop;
     if (!bridge) return;
-    if (activeRunId) {
-      showToast("请等待当前任务完成或停止后再重启更新");
+    if (hasAnyActiveRun) {
+      showToast("请等待运行中的任务完成或停止后再重启更新");
       return;
     }
     const res = await bridge.quitAndInstallUpdate();
@@ -888,7 +979,7 @@ export function App() {
   const handleSelectExecutionTarget = async (target: ExecutionTarget, distro?: string | null) => {
     if (switchingHost) return;
     setSwitchingHost(true);
-    setActionNotice(null);
+    clearAllLiveRuns();
     try {
       const nextDistro = distro ?? wslDistro ?? hostStatus?.wsl.defaultDistro ?? null;
       if (window.lumiDesktop) {
@@ -905,7 +996,7 @@ export function App() {
       setSelectedSessionId(null);
       await refreshBootstrap();
     } catch (err) {
-      setActionNotice(err instanceof Error ? err.message : "切换环境失败");
+      showToast(err instanceof Error ? err.message : "切换环境失败");
     } finally {
       setSwitchingHost(false);
     }
@@ -953,9 +1044,14 @@ export function App() {
       setRuntimeState(null);
       return;
     }
+    let cancelled = false;
     void daemonApi.listMessages(selectedSessionId).then((res) => {
+      if (cancelled) return;
       setMessages(res.messages);
     });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedSessionId]);
 
   // 切换会话或运行时后，拉取该运行时真实的模型列表、effort 档位与上下文占用（后端已走持久化目录缓存秒回）
@@ -1062,7 +1158,10 @@ export function App() {
         setRuntimeCatalogs((prev) => ({ ...prev, [updated.engineKind]: updated }));
       }
     } catch (err) {
-      setActionNotice(err instanceof Error ? err.message : "切换模型配置失败");
+      setSessionActionNotice(
+        selectedSessionId,
+        err instanceof Error ? err.message : "切换模型配置失败",
+      );
     }
   };
 
@@ -1192,6 +1291,12 @@ export function App() {
   const handleDeleteSession = async (sessionId: string) => {
     try {
       await daemonApi.deleteSession(sessionId);
+      unsubBySessionRef.current[sessionId]?.();
+      delete unsubBySessionRef.current[sessionId];
+      delete pendingCancelBySessionRef.current[sessionId];
+      clearSessionLiveRun(sessionId);
+      updateSessionQueuedPrompts(sessionId, () => []);
+      setSessionActionNotice(sessionId, null);
       if (selectedWsId) {
         const res = await daemonApi.listSessions(selectedWsId);
         setSessionsByWs((prev) => ({ ...prev, [selectedWsId]: res.sessions }));
@@ -1211,12 +1316,8 @@ export function App() {
   };
 
   const handleSignOutAll = useCallback(async () => {
-    unsubRef.current?.();
-    unsubRef.current = null;
+    clearAllLiveRuns();
     resetChatEphemeralState();
-    setActiveRunId(null);
-    setActiveRunSessionId(null);
-    setActiveRunEngine(null);
     setExtraCloudWorkspaces([]);
     setSelectedCloudWsId(null);
     window.localStorage.removeItem(CLOUD_WS_KEY);
@@ -1228,7 +1329,7 @@ export function App() {
     clearSlashSkillsCache();
     await daemonApi.signOutLumiAccount();
     await refreshBootstrap();
-  }, [resetChatEphemeralState, refreshBootstrap]);
+  }, [clearAllLiveRuns, resetChatEphemeralState, refreshBootstrap]);
 
   const handleCreateSession = async (wsId: string) => {
     const currentList = sessionsByWs[wsId] ?? [];
@@ -1294,33 +1395,38 @@ export function App() {
       !activeRunId.startsWith("pending_") &&
       (activeRunEngine === "pi" || activeRunEngine === "acp-codex"),
   );
-  const pendingCancelRef = useRef(false);
 
   const handleCancelActiveRun = useCallback(() => {
-    if (!activeRunId) return;
+    if (!selectedSessionId || !activeRunId) return;
     if (activeRunId.startsWith("pending_")) {
-      pendingCancelRef.current = true;
+      pendingCancelBySessionRef.current[selectedSessionId] = true;
       return;
     }
     void daemonApi.cancelRun(activeRunId);
-  }, [activeRunId]);
+  }, [selectedSessionId, activeRunId]);
 
-  const startTurnImmediately = async (text: string) => {
-    if (!selectedSessionId) return;
-    const targetSessionId = selectedSessionId;
-    const turnEngine = activeEngine;
+  const startTurnImmediately = async (text: string, explicitSessionId?: string) => {
+    const targetSessionId = explicitSessionId ?? selectedSessionId;
+    if (!targetSessionId) return;
+    const targetWsId =
+      Object.entries(sessionsByWs).find(([, list]) =>
+        list.some((s) => s.id === targetSessionId),
+      )?.[0] ?? selectedWsId;
+    const sessionEngine =
+      targetWsId && targetSessionId !== selectedSessionId
+        ? (sessionsByWs[targetWsId]?.find((s) => s.id === targetSessionId)?.engineKind ??
+          activeEngine)
+        : activeEngine;
+    const turnEngine = sessionEngine;
     const now = Date.now();
     const optimisticRunId = `pending_${now}`;
     const optimisticMsgId = -now;
 
     lastUserPromptRef.current[targetSessionId] = text;
-    pendingCancelRef.current = false;
-    setStreamingText("");
-    setStreamingThinking("");
-    setToolTraces([]);
-    setActionNotice(null);
+    pendingCancelBySessionRef.current[targetSessionId] = false;
+    setSessionActionNotice(targetSessionId, null);
 
-    // 乐观更新：按下发送 0ms 立即展示用户气泡与运行态，不再等待 HTTP 往返和整表拉取
+    // 乐观更新：按下发送 0ms 立即展示用户气泡与运行态（按会话隔离，切会话不串台）
     const optimisticUserMessage: MessageItem = {
       id: optimisticMsgId,
       sessionId: targetSessionId,
@@ -1329,11 +1435,20 @@ export function App() {
       contentText: text,
       createdAt: now,
     };
-    setMessages((prev) => [...prev, optimisticUserMessage]);
-    setActiveRunId(optimisticRunId);
-    setActiveRunStartedAtMs(now);
-    setActiveRunSessionId(targetSessionId);
-    setActiveRunEngine(turnEngine);
+    if (targetSessionId === selectedSessionIdRef.current) {
+      setMessages((prev) => [...prev, optimisticUserMessage]);
+    }
+    setLiveRunsBySession((prev) => ({
+      ...prev,
+      [targetSessionId]: {
+        runId: optimisticRunId,
+        startedAtMs: now,
+        engine: turnEngine,
+        streamingText: "",
+        streamingThinking: "",
+        toolTraces: [],
+      },
+    }));
 
     try {
       const { runId } = await daemonApi.startTurn(targetSessionId, {
@@ -1343,16 +1458,22 @@ export function App() {
         executionTarget,
         wslDistro: executionTarget === "wsl" ? (wslDistro ?? undefined) : undefined,
       });
-      setActiveRunId(runId);
-      setMessages((prev) => prev.map((m) => (m.id === optimisticMsgId ? { ...m, runId } : m)));
+      setLiveRunsBySession((prev) => {
+        const cur = prev[targetSessionId];
+        if (!cur || cur.runId !== optimisticRunId) return prev;
+        return { ...prev, [targetSessionId]: { ...cur, runId } };
+      });
+      if (targetSessionId === selectedSessionIdRef.current) {
+        setMessages((prev) => prev.map((m) => (m.id === optimisticMsgId ? { ...m, runId } : m)));
+      }
 
-      if (pendingCancelRef.current) {
-        pendingCancelRef.current = false;
+      if (pendingCancelBySessionRef.current[targetSessionId]) {
+        pendingCancelBySessionRef.current[targetSessionId] = false;
         void daemonApi.cancelRun(runId);
       }
 
-      // 建立 SSE 订阅（用户消息已在乐观更新中展示，无需再发一次多余的 GET /messages）
-      unsubRef.current?.();
+      // 建立按会话隔离的 SSE 订阅（用户消息已在乐观更新中展示，无需再发一次多余的 GET /messages）
+      unsubBySessionRef.current[targetSessionId]?.();
       let settled = false;
       let pendingTextDelta = "";
       let pendingThinkingDelta = "";
@@ -1362,16 +1483,25 @@ export function App() {
           window.cancelAnimationFrame(flushRafId);
           flushRafId = null;
         }
-        if (pendingTextDelta) {
-          const chunk = pendingTextDelta;
-          pendingTextDelta = "";
-          setStreamingText((prev) => prev + chunk);
-        }
-        if (pendingThinkingDelta) {
-          const chunk = pendingThinkingDelta;
-          pendingThinkingDelta = "";
-          setStreamingThinking((prev) => prev + chunk);
-        }
+        if (!pendingTextDelta && !pendingThinkingDelta) return;
+        const textChunk = pendingTextDelta;
+        const thinkingChunk = pendingThinkingDelta;
+        pendingTextDelta = "";
+        pendingThinkingDelta = "";
+        setLiveRunsBySession((prev) => {
+          const cur = prev[targetSessionId];
+          if (!cur || cur.runId !== runId) return prev;
+          return {
+            ...prev,
+            [targetSessionId]: {
+              ...cur,
+              streamingText: textChunk ? cur.streamingText + textChunk : cur.streamingText,
+              streamingThinking: thinkingChunk
+                ? cur.streamingThinking + thinkingChunk
+                : cur.streamingThinking,
+            },
+          };
+        });
       };
       const scheduleDeltaFlush = () => {
         if (flushRafId !== null) return;
@@ -1389,42 +1519,62 @@ export function App() {
             scheduleDeltaFlush();
           } else if (ev.type === "tool_start") {
             flushStreamingDeltas();
-            setToolTraces((prev) => [
-              ...prev,
-              { id: ev.toolCallId, name: ev.toolName, status: "running" },
-            ]);
+            setLiveRunsBySession((prev) => {
+              const cur = prev[targetSessionId];
+              if (!cur || cur.runId !== runId) return prev;
+              return {
+                ...prev,
+                [targetSessionId]: {
+                  ...cur,
+                  toolTraces: [
+                    ...cur.toolTraces,
+                    { id: ev.toolCallId, name: ev.toolName, status: "running" },
+                  ],
+                },
+              };
+            });
           } else if (ev.type === "tool_end") {
-            setToolTraces((prev) =>
-              prev.map((t) =>
-                t.id === ev.toolCallId
-                  ? { ...t, status: ev.isError ? "error" : "ok", summary: ev.summary }
-                  : t,
-              ),
-            );
+            setLiveRunsBySession((prev) => {
+              const cur = prev[targetSessionId];
+              if (!cur || cur.runId !== runId) return prev;
+              return {
+                ...prev,
+                [targetSessionId]: {
+                  ...cur,
+                  toolTraces: cur.toolTraces.map((t) =>
+                    t.id === ev.toolCallId
+                      ? { ...t, status: ev.isError ? "error" : "ok", summary: ev.summary }
+                      : t,
+                  ),
+                },
+              };
+            });
           } else if (ev.type === "usage_update") {
-            setRuntimeState((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    contextUsedTokens: ev.usedTokens,
-                    contextWindowTokens: ev.windowTokens,
-                    contextPercent: ev.percent,
-                  }
-                : {
-                    engineKind: turnEngine,
-                    supportsSteer: turnEngine === "pi" || turnEngine === "acp-codex",
-                    currentModel: null,
-                    models: [],
-                    currentEffort: null,
-                    efforts: [],
-                    contextUsedTokens: ev.usedTokens,
-                    contextWindowTokens: ev.windowTokens,
-                    contextPercent: ev.percent,
-                  },
-            );
+            if (targetSessionId === selectedSessionIdRef.current) {
+              setRuntimeState((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      contextUsedTokens: ev.usedTokens,
+                      contextWindowTokens: ev.windowTokens,
+                      contextPercent: ev.percent,
+                    }
+                  : {
+                      engineKind: turnEngine,
+                      supportsSteer: turnEngine === "pi" || turnEngine === "acp-codex",
+                      currentModel: null,
+                      models: [],
+                      currentEffort: null,
+                      efforts: [],
+                      contextUsedTokens: ev.usedTokens,
+                      contextWindowTokens: ev.windowTokens,
+                      contextPercent: ev.percent,
+                    },
+              );
+            }
           } else if (ev.type === "approval_created") {
-            if (selectedWsId) {
-              void refreshLocalApprovals(selectedWsId);
+            if (targetWsId) {
+              void refreshLocalApprovals(targetWsId);
             }
             void window.lumiDesktop?.notify({
               title: "新的待签核卡片",
@@ -1438,13 +1588,9 @@ export function App() {
             }
             pendingTextDelta = "";
             pendingThinkingDelta = "";
-            setActiveRunId(null);
-            setActiveRunSessionId(null);
-            setActiveRunEngine(null);
-            setStreamingText("");
-            setStreamingThinking("");
-            setToolTraces([]);
-            if (ev.error) setActionNotice(ev.error);
+            delete unsubBySessionRef.current[targetSessionId];
+            clearSessionLiveRun(targetSessionId, runId);
+            if (ev.error) setSessionActionNotice(targetSessionId, ev.error);
             if (
               targetSessionId !== selectedSessionIdRef.current ||
               activeViewRef.current !== "chat"
@@ -1455,19 +1601,23 @@ export function App() {
               }));
             }
             if (targetSessionId === selectedSessionIdRef.current) {
-              void daemonApi.listMessages(targetSessionId).then((r) => setMessages(r.messages));
+              void daemonApi.listMessages(targetSessionId).then((r) => {
+                if (targetSessionId === selectedSessionIdRef.current) {
+                  setMessages(r.messages);
+                }
+              });
             }
-            if (selectedWsId) {
-              void refreshWorkspaceContext(selectedWsId);
+            if (targetWsId) {
+              void refreshWorkspaceContext(targetWsId);
             }
             // 仅当本轮正常完成且未停在签核态时自动发下一条排队消息；失败/取消/待签核保留队列待用户确认
-            if (ev.status === "completed" && queuedPromptsRef.current.length > 0) {
-              const [nextItem, ...rest] = queuedPromptsRef.current;
-              queuedPromptsRef.current = rest;
-              setQueuedPrompts(rest);
+            const sessionQueue = queuedPromptsBySessionRef.current[targetSessionId] ?? [];
+            if (ev.status === "completed" && sessionQueue.length > 0) {
+              const [nextItem, ...rest] = sessionQueue;
+              updateSessionQueuedPrompts(targetSessionId, () => rest);
               if (nextItem) {
                 setTimeout(() => {
-                  void startTurnImmediately(nextItem.text);
+                  void startTurnImmediately(nextItem.text, targetSessionId);
                 }, 80);
               }
             }
@@ -1479,14 +1629,22 @@ export function App() {
             window.cancelAnimationFrame(flushRafId);
             flushRafId = null;
           }
-          setActiveRunId(null);
-          setActiveRunSessionId(null);
-          setActiveRunEngine(null);
-          setActionNotice("与本机后台服务的事件连接中断，已重新拉取最新消息");
-          void daemonApi.listMessages(targetSessionId).then((r) => setMessages(r.messages));
+          delete unsubBySessionRef.current[targetSessionId];
+          clearSessionLiveRun(targetSessionId, runId);
+          setSessionActionNotice(
+            targetSessionId,
+            "与本机后台服务的事件连接中断，已重新拉取最新消息",
+          );
+          if (targetSessionId === selectedSessionIdRef.current) {
+            void daemonApi.listMessages(targetSessionId).then((r) => {
+              if (targetSessionId === selectedSessionIdRef.current) {
+                setMessages(r.messages);
+              }
+            });
+          }
         },
       );
-      unsubRef.current = () => {
+      unsubBySessionRef.current[targetSessionId] = () => {
         if (flushRafId !== null) {
           window.cancelAnimationFrame(flushRafId);
           flushRafId = null;
@@ -1494,13 +1652,13 @@ export function App() {
         rawUnsub();
       };
     } catch (err) {
-      pendingCancelRef.current = false;
-      setMessages((prev) => prev.filter((m) => m.id !== optimisticMsgId));
-      setActiveRunId(null);
-      setActiveRunSessionId(null);
-      setActiveRunEngine(null);
-      setInputText((prev) => (prev.trim() ? prev : text));
-      setActionNotice((err as Error).message);
+      pendingCancelBySessionRef.current[targetSessionId] = false;
+      if (targetSessionId === selectedSessionIdRef.current) {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticMsgId));
+        setInputText((prev) => (prev.trim() ? prev : text));
+      }
+      clearSessionLiveRun(targetSessionId);
+      setSessionActionNotice(targetSessionId, (err as Error).message);
     }
   };
 
@@ -1738,8 +1896,8 @@ export function App() {
           : mentionLines.join("\n")
         : rawBody;
 
-    if (activeRunId) {
-      if (canSteerActiveRun && selectedSessionId) {
+    if (activeRunId && selectedSessionId) {
+      if (canSteerActiveRun) {
         if (!overrideText) {
           setInputText("");
           setAttachedMentions([]);
@@ -1760,10 +1918,11 @@ export function App() {
           await daemonApi.steerRun(activeRunId, text);
         } catch (err) {
           setMessages((prev) => prev.filter((m) => m.id !== steerMsgId));
-          setActionNotice((err as Error).message);
+          setSessionActionNotice(selectedSessionId, (err as Error).message);
         }
       } else {
-        if (queuedPromptsRef.current.length >= MAX_QUEUED_PROMPTS) {
+        const currentQueue = queuedPromptsBySessionRef.current[selectedSessionId] ?? [];
+        if (currentQueue.length >= MAX_QUEUED_PROMPTS) {
           showToast(`最多排队 ${MAX_QUEUED_PROMPTS} 条消息`);
           return;
         }
@@ -1771,12 +1930,10 @@ export function App() {
           setInputText("");
           setAttachedMentions([]);
         }
-        const next = [
-          ...queuedPromptsRef.current,
+        updateSessionQueuedPrompts(selectedSessionId, (prev) => [
+          ...prev,
           { id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, text },
-        ];
-        queuedPromptsRef.current = next;
-        setQueuedPrompts(next);
+        ]);
       }
       return;
     }
@@ -1809,10 +1966,10 @@ export function App() {
       setActiveModelId(settingsModel);
       await refreshBootstrap();
       setSettingsApiKey("");
-      setActionNotice("已保存设置");
+      showToast("已保存设置");
       setShowSettingsModal(false);
     } catch (err) {
-      setActionNotice((err as Error).message);
+      showToast((err as Error).message);
     }
   };
 
@@ -2012,7 +2169,7 @@ export function App() {
             activeWorkspaceId={selectedWsId}
             sessions={activeSessionsList}
             selectedSessionId={selectedSessionId}
-            activeRunSessionId={activeRunSessionId}
+            runningSessionIds={runningSessionIds}
             sessionUnreadStatus={sessionUnreadStatus}
             accountEmail={lumiAccount?.user?.email ?? null}
             onSelectSession={handleSidebarSelectSession}
@@ -2268,7 +2425,12 @@ export function App() {
                     void handleSignOutAll();
                   }}
                   onToast={showToast}
+                  updateStatus={updateStatus}
+                  onCheckForUpdates={handleSidebarCheckUpdates}
+                  onInstallUpdate={handleSidebarInstallUpdate}
+                  onOpenUpdateReleaseUrl={handleOpenReleaseUrl}
                   onTenantSwitched={async () => {
+                    clearAllLiveRuns();
                     resetChatEphemeralState();
                     setExtraCloudWorkspaces([]);
                     setSelectedCloudWsId(null);
@@ -2369,7 +2531,7 @@ export function App() {
                       )}
                       <button
                         type="button"
-                        onClick={() => setActionNotice(null)}
+                        onClick={() => setSessionActionNotice(selectedSessionId, null)}
                         className="cursor-pointer text-xs underline"
                       >
                         关闭
@@ -2482,16 +2644,14 @@ export function App() {
                                 <span className="truncate text-foreground">{item.text}</span>
                               </div>
                               <div className="flex shrink-0 items-center gap-1">
-                                {!activeRunId && (
+                                {!activeRunId && selectedSessionId && (
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      const next = queuedPromptsRef.current.filter(
-                                        (q) => q.id !== item.id,
+                                      updateSessionQueuedPrompts(selectedSessionId, (prev) =>
+                                        prev.filter((q) => q.id !== item.id),
                                       );
-                                      queuedPromptsRef.current = next;
-                                      setQueuedPrompts(next);
-                                      void startTurnImmediately(item.text);
+                                      void startTurnImmediately(item.text, selectedSessionId);
                                     }}
                                     title="立即发送"
                                     className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-medium text-foreground hover:bg-accent"
@@ -2502,11 +2662,11 @@ export function App() {
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const next = queuedPromptsRef.current.filter(
-                                      (q) => q.id !== item.id,
-                                    );
-                                    queuedPromptsRef.current = next;
-                                    setQueuedPrompts(next);
+                                    if (selectedSessionId) {
+                                      updateSessionQueuedPrompts(selectedSessionId, (prev) =>
+                                        prev.filter((q) => q.id !== item.id),
+                                      );
+                                    }
                                     setInputText((prev) =>
                                       prev.trim() ? `${prev}\n${item.text}` : item.text,
                                     );
@@ -2520,11 +2680,11 @@ export function App() {
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const next = queuedPromptsRef.current.filter(
-                                      (q) => q.id !== item.id,
-                                    );
-                                    queuedPromptsRef.current = next;
-                                    setQueuedPrompts(next);
+                                    if (selectedSessionId) {
+                                      updateSessionQueuedPrompts(selectedSessionId, (prev) =>
+                                        prev.filter((q) => q.id !== item.id),
+                                      );
+                                    }
                                   }}
                                   title="移除"
                                   className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"

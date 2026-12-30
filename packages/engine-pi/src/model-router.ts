@@ -16,11 +16,12 @@ import { type ModelConfig, PROVIDER_PRESETS } from "@lumi-desktop/shared";
 export function buildPiModel(config: ModelConfig): Model<Api> {
   const preset = PROVIDER_PRESETS[config.provider];
   const baseUrl = config.baseUrl ?? preset.defaultBaseUrl;
+  const wireApi = config.wireApi ?? preset.wireApi;
   const isOpenRouter = config.provider === "openrouter";
   return {
     id: config.modelId,
     name: `${preset.label} / ${config.modelId}`,
-    api: preset.wireApi,
+    api: wireApi,
     provider: config.provider,
     baseUrl,
     input: ["text", "image"],
@@ -35,7 +36,7 @@ export function buildPiModel(config: ModelConfig): Model<Api> {
       cacheRead: 0,
       cacheWrite: 0,
     },
-    ...(isOpenRouter && preset.wireApi === "openai-completions"
+    ...(isOpenRouter && wireApi === "openai-completions"
       ? {
           compat: {
             openRouterRouting: {
