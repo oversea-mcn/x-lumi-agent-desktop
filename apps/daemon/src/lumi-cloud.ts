@@ -646,7 +646,7 @@ export class LumiCloudAccountStore {
       if (!meRes.ok || typeof meRes.data !== "object" || meRes.data === null) {
         if (meRes.status === 401) {
           this.clearSession();
-          this.syncError = "Lumi 登录已过期，请重新使用 Google 登录";
+          this.syncError = "Lumi 登录已过期，请重新登录";
           return this.getSnapshot();
         }
         this.syncError = `同步账号信息失败 (${meRes.status})`;

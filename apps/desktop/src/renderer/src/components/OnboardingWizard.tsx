@@ -27,9 +27,6 @@ interface OnboardingWizardProps {
   executionTarget: ExecutionTarget;
   wslDistro: string | null;
   hasAnyWorkspace: boolean;
-  onGoogleSignIn: (
-    siteOrigin: string,
-  ) => Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
   onSendEmailCode: (
     email: string,
     siteOrigin: string,
@@ -51,29 +48,6 @@ interface OnboardingWizardProps {
   }) => Promise<void>;
   onPickDirectory: () => Promise<string | null>;
   onFinish: () => void;
-}
-
-function GoogleIcon() {
-  return (
-    <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0" aria-hidden="true">
-      <path
-        fill="#4285F4"
-        d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47a5.54 5.54 0 0 1-2.4 3.63v3h3.88c2.27-2.09 3.54-5.17 3.54-8.87Z"
-      />
-      <path
-        fill="#34A853"
-        d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3c-1.08.72-2.45 1.15-4.05 1.15-3.12 0-5.77-2.11-6.72-4.95H1.29v3.09A12 12 0 0 0 12 24Z"
-      />
-      <path
-        fill="#FBBC05"
-        d="M5.28 14.29A7.18 7.18 0 0 1 4.9 12c0-.79.14-1.56.38-2.29V6.62H1.29A12 12 0 0 0 0 12c0 1.94.46 3.77 1.29 5.38l3.99-3.09Z"
-      />
-      <path
-        fill="#EA4335"
-        d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.29 6.62l3.99 3.09c.95-2.84 3.6-4.96 6.72-4.96Z"
-      />
-    </svg>
-  );
 }
 
 const RUNTIME_DESCRIPTIONS: Record<
@@ -115,7 +89,6 @@ export function OnboardingWizard({
   executionTarget,
   wslDistro,
   hasAnyWorkspace,
-  onGoogleSignIn,
   onSendEmailCode,
   onVerifyEmailCode,
   onSignOut,
@@ -128,7 +101,6 @@ export function OnboardingWizard({
 }: OnboardingWizardProps) {
   const [step, setStep] = useState<1 | 2 | 3>(initialStep);
   const [siteOrigin, setSiteOrigin] = useState("https://www.solomcn.com");
-  const [signingIn, setSigningIn] = useState(false);
   const [email, setEmail] = useState("");
   const [emailCode, setEmailCode] = useState("");
   const [codeSent, setCodeSent] = useState(false);
@@ -163,23 +135,6 @@ export function OnboardingWizard({
 
   const isSignedIn = Boolean(lumiAccount?.signedIn && lumiAccount.user);
   const cliMap = new Map((health?.cliEngines ?? []).map((c) => [c.kind, c]));
-
-  const handleGoogleClick = async () => {
-    setStepError(null);
-    setSigningIn(true);
-    try {
-      const res = await onGoogleSignIn(siteOrigin);
-      if (res.ok) {
-        setStep(2);
-      } else if (!res.cancelled) {
-        setStepError(res.error ?? "Google 登录失败");
-      }
-    } catch (err) {
-      setStepError(err instanceof Error ? err.message : "Google 登录失败");
-    } finally {
-      setSigningIn(false);
-    }
-  };
 
   const handleSendEmailCode = async () => {
     const trimmed = email.trim();
@@ -334,12 +289,12 @@ export function OnboardingWizard({
 
         {/* 内容区 */}
         <div className="max-h-[62vh] overflow-y-auto px-6 py-6">
-          {/* Step 1: Google 注册 / 登录 */}
+          {/* Step 1: 邮箱验证码登录 */}
           {step === 1 && (
             <div className="mx-auto max-w-md space-y-5 py-2 text-center">
               <LumiLogo size="lg" className="mx-auto" />
 
-              <h3 className="text-lg font-semibold text-ink">登录 Lumi</h3>
+              <h3 className="text-lg font-semibold text-ink">邮箱登录</h3>
 
               {isSignedIn && lumiAccount?.user ? (
                 <div className="space-y-3 rounded-xl border border-tide/40 bg-tide/10 p-4 text-left">
@@ -366,34 +321,7 @@ export function OnboardingWizard({
                   </div>
                 </div>
               ) : (
-                <div className="space-y-4 text-left">
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      disabled={signingIn}
-                      onClick={() => void handleGoogleClick()}
-                      className="flex flex-1 items-center justify-center gap-2.5 rounded-xl bg-white px-4 py-2.5 text-sm font-semibold text-[#18191c] shadow-sm transition hover:bg-neutral-100 disabled:opacity-60"
-                    >
-                      <GoogleIcon />
-                      <span>{signingIn ? "请在浏览器完成登录..." : "使用 Google 账号继续"}</span>
-                    </button>
-                    {signingIn && (
-                      <button
-                        type="button"
-                        onClick={() => void window.lumiDesktop?.cancelGoogleSignIn()}
-                        className="rounded-xl border border-border bg-secondary px-3 text-xs text-ink-muted hover:text-ink"
-                      >
-                        取消
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-3 text-[11px] text-ink-faint">
-                    <div className="h-px flex-1 bg-border" />
-                    <span>或邮箱登录</span>
-                    <div className="h-px flex-1 bg-border" />
-                  </div>
-
+                <div className="space-y-3 text-left">
                   <div className="space-y-2.5">
                     <div className="flex gap-2">
                       <input
@@ -413,7 +341,11 @@ export function OnboardingWizard({
                         type="button"
                         disabled={sendingCode || cooldown > 0 || !email.trim()}
                         onClick={() => void handleSendEmailCode()}
-                        className="shrink-0 rounded-xl border border-border bg-secondary px-3.5 py-2.5 text-xs font-medium text-ink transition hover:bg-accent disabled:opacity-45"
+                        className={`shrink-0 rounded-xl px-3.5 py-2.5 text-xs font-medium transition disabled:opacity-45 ${
+                          codeSent
+                            ? "border border-border bg-secondary text-ink hover:bg-accent"
+                            : "bg-primary font-semibold text-primary-foreground hover:opacity-90"
+                        }`}
                       >
                         {sendingCode
                           ? "发送中..."
@@ -448,7 +380,7 @@ export function OnboardingWizard({
                           onClick={() => void handleVerifyEmailCode()}
                           className="shrink-0 rounded-xl bg-primary px-4 py-2.5 text-xs font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-45"
                         >
-                          {verifyingCode ? "验证中..." : "邮箱登录"}
+                          {verifyingCode ? "验证中..." : "登录"}
                         </button>
                       </div>
                     )}

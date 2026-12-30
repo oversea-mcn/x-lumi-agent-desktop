@@ -3147,13 +3147,6 @@ export function App() {
           executionTarget={executionTarget}
           wslDistro={wslDistro}
           hasAnyWorkspace={workspaces.length > 0}
-          onGoogleSignIn={async (origin) => {
-            const res = await daemonApi.signInWithGoogle(origin);
-            if (res.ok) {
-              await refreshBootstrap();
-            }
-            return res;
-          }}
           onSendEmailCode={async (email, origin) => daemonApi.sendEmailCode(email, origin)}
           onVerifyEmailCode={async (email, code, origin) => {
             const res = await daemonApi.verifyEmailCode(email, code, origin);
