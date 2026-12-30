@@ -12,15 +12,13 @@ const binOutDir = resolve(rootDir, "apps/desktop/resources/bin");
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
 
-await build({
+const baseEsbuildOptions = {
   entryPoints: [resolve(rootDir, "apps/daemon/src/main.ts")],
-  outfile,
   bundle: true,
   platform: "node",
   format: "esm",
   target: "node22",
   sourcemap: false,
-  minify: true,
   external: ["node:*"],
   banner: {
     js: [
@@ -28,10 +26,47 @@ await build({
       "const require = __lumiCreateRequire(import.meta.url);",
     ].join("\n"),
   },
+};
+
+/**
+ * 校验 esbuild 单文件打包产物中不存在孤立未调用的 `__esm` 惰性初始化器。
+ * 防止上游包声明 `sideEffects` 白名单 + 动态 `import()` 触发 esbuild 遗漏 `init_*()` 调用，
+ * 导致运行期出现 `<minified> is not a constructor`。
+ */
+function findUncalledEsmInitializers(bundleCode) {
+  const initDecls = [...bundleCode.matchAll(/\bvar (init_\w+) = __esm\(/g)].map((m) => m[1]);
+  const uncalled = initDecls.filter((name) => {
+    const callPattern = new RegExp(`\\b${name}\\(`, "g");
+    return !callPattern.test(bundleCode);
+  });
+  return { total: initDecls.length, uncalled };
+}
+
+await build({
+  ...baseEsbuildOptions,
+  outfile,
+  minify: true,
   logLevel: "info",
 });
 
-console.log(`[build-daemon] bundled ${outfile}`);
+const auditResult = await build({
+  ...baseEsbuildOptions,
+  write: false,
+  minify: false,
+  logLevel: "silent",
+});
+const auditCode = auditResult.outputFiles[0]?.text ?? "";
+const { total: esmInitCount, uncalled: uncalledEsmInits } = findUncalledEsmInitializers(auditCode);
+if (uncalledEsmInits.length > 0) {
+  rmSync(outfile, { force: true });
+  throw new Error(
+    `[build-daemon] bundle audit failed: uncalled __esm initializers detected: ${uncalledEsmInits.join(", ")}`,
+  );
+}
+
+console.log(
+  `[build-daemon] bundled ${outfile} (verified 0 uncalled __esm initializers across ${esmInitCount} modules)`,
+);
 
 // 复制当前构建平台的内置 ffmpeg / ffprobe 二进制到 resources/bin，供打包版零依赖使用
 rmSync(binOutDir, { recursive: true, force: true });

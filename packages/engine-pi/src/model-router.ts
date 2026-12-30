@@ -1,12 +1,15 @@
 import type { StreamFn } from "@earendil-works/pi-agent-core";
-import {
-  type Api,
-  type AssistantMessageEventStream,
-  lazyStream,
-  type Model,
-  type SimpleStreamOptions,
-  type TranscriptContext,
+import type {
+  Api,
+  AssistantMessageEventStream,
+  Model,
+  SimpleStreamOptions,
+  TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { streamSimple as anthropicStreamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
+import { streamSimple as googleStreamSimple } from "@earendil-works/pi-ai/api/google-generative-ai";
+import { streamSimple as openaiCompletionsStreamSimple } from "@earendil-works/pi-ai/api/openai-completions";
+import { streamSimple as openaiResponsesStreamSimple } from "@earendil-works/pi-ai/api/openai-responses";
 import { type ModelConfig, PROVIDER_PRESETS } from "@lumi-desktop/shared";
 
 /** 将用户的 BYOK ModelConfig 转为 pi-ai 标准 Model 对象。 */
@@ -45,37 +48,28 @@ export function buildPiModel(config: ModelConfig): Model<Api> {
   };
 }
 
-/** 按 model.api 懒加载对应 Wire 协议实现，避免启动时加载全部供应商 SDK。 */
+/** 按 model.api 静态分发到对应 Wire 协议实现，避免单文件 esbuild 打包时 dynamic import + lazyStream 触发 __esm 初始化遗漏。 */
 export const createMultiWireStreamFn = (): StreamFn => {
   return (
     model: Model<Api>,
     context: TranscriptContext,
     options?: SimpleStreamOptions,
   ): AssistantMessageEventStream => {
-    return lazyStream(
-      model,
-      async () => {
-        switch (model.api) {
-          case "anthropic-messages": {
-            const mod = await import("@earendil-works/pi-ai/api/anthropic-messages");
-            return mod.streamSimple(model as Model<"anthropic-messages">, context, options);
-          }
-          case "openai-responses": {
-            const mod = await import("@earendil-works/pi-ai/api/openai-responses");
-            return mod.streamSimple(model as Model<"openai-responses">, context, options);
-          }
-          case "google-generative-ai": {
-            const mod = await import("@earendil-works/pi-ai/api/google-generative-ai");
-            return mod.streamSimple(model as Model<"google-generative-ai">, context, options);
-          }
-          default: {
-            const mod = await import("@earendil-works/pi-ai/api/openai-completions");
-            return mod.streamSimple(model as Model<"openai-completions">, context, options);
-          }
-        }
-      },
-      undefined,
-      options?.signal,
-    );
+    switch (model.api) {
+      case "anthropic-messages":
+        return anthropicStreamSimple(model as Model<"anthropic-messages">, context, options);
+      case "openai-responses":
+        return openaiResponsesStreamSimple(model as Model<"openai-responses">, context, options);
+      case "google-generative-ai":
+        return googleStreamSimple(model as Model<"google-generative-ai">, context, options);
+      case "openai-completions":
+        return openaiCompletionsStreamSimple(
+          model as Model<"openai-completions">,
+          context,
+          options,
+        );
+      default:
+        throw new Error(`Unsupported model wire API: ${String(model.api)}`);
+    }
   };
 };
