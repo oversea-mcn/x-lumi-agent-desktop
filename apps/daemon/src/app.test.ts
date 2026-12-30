@@ -345,7 +345,141 @@ describe("daemon HTTP + SSE contract", () => {
         method: "POST",
       });
       expect(((await cancelRes.json()) as { status: string }).status).toBe("canceled");
+
+      // 6. 验证定时任务已写入本地站内通知，且支持单条/全部已读
+      const notifRes = await app.request(`/api/workspaces/${workspace.id}/local-notifications`);
+      expect(notifRes.status).toBe(200);
+      const notifJson = (await notifRes.json()) as {
+        items: Array<{ id: string; title: string; readAt: string | null }>;
+        unreadCount: number;
+      };
+      expect(notifJson.items.length).toBeGreaterThanOrEqual(1);
+      expect(notifJson.unreadCount).toBeGreaterThanOrEqual(1);
+      const firstNotif = notifJson.items[0];
+      if (!firstNotif) throw new Error("expected local notification");
+      const readRes = await app.request(`/api/local-notifications/${firstNotif.id}/read`, {
+        method: "POST",
+      });
+      expect(readRes.status).toBe(200);
+      const readAllRes = await app.request(
+        `/api/workspaces/${workspace.id}/local-notifications/read-all`,
+        { method: "POST" },
+      );
+      expect(readAllRes.status).toBe(200);
+      const afterRead = (await (
+        await app.request(`/api/workspaces/${workspace.id}/local-notifications`)
+      ).json()) as { unreadCount: number };
+      expect(afterRead.unreadCount).toBe(0);
     } finally {
+      db.close();
+    }
+  });
+
+  it("supports session rename, pin ordering, delete guard, auto-title, and document media classification", async () => {
+    const wsDir = mkdtempSync(join(tmpdir(), "lumi-daemon-sess-"));
+    temps.push(wsDir);
+    writeFileSync(join(wsDir, "report.html"), "<h1>Weekly Report</h1>");
+    writeFileSync(join(wsDir, "notes.md"), "# Notes");
+
+    const gate: { release: (() => void) | null } = { release: null };
+    const blockingEngine: LumiAgentEngine = {
+      kind: "pi",
+      async runTurn(request) {
+        request.onEvent({
+          type: "run_started",
+          runId: request.runId,
+          engineKind: "pi",
+          at: Date.now(),
+        });
+        await new Promise<void>((resolve) => {
+          gate.release = resolve;
+        });
+        return { assistantText: "done", status: "completed" };
+      },
+      async cancel() {
+        gate.release?.();
+      },
+    };
+
+    const db = openDatabase(":memory:");
+    try {
+      const { app } = createDaemonApp({
+        sqlite: db.sqlite,
+        piEngine: blockingEngine,
+      });
+
+      const wsRes = await app.request("/api/workspaces", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Sess WS", rootDir: wsDir }),
+      });
+      const { workspace, defaultSession } = (await wsRes.json()) as {
+        workspace: { id: string };
+        defaultSession: { id: string };
+      };
+
+      // 文档文件扫描与 MIME 校验
+      const mediaRes = await app.request(`/api/workspaces/${workspace.id}/media`);
+      const mediaJson = (await mediaRes.json()) as {
+        items: Array<{ name: string; kind: string }>;
+      };
+      expect(mediaJson.items.find((i) => i.name === "report.html")?.kind).toBe("document");
+      expect(mediaJson.items.find((i) => i.name === "notes.md")?.kind).toBe("document");
+      const htmlFileRes = await app.request(
+        `/api/workspaces/${workspace.id}/media/file?path=${encodeURIComponent(join(wsDir, "report.html"))}`,
+      );
+      expect(htmlFileRes.headers.get("content-type")).toContain("text/html");
+
+      // 创建第二个会话并置顶
+      const s2Res = await app.request(`/api/workspaces/${workspace.id}/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "对话 2" }),
+      });
+      const { session: s2 } = (await s2Res.json()) as { session: { id: string } };
+
+      const patchRes = await app.request(`/api/sessions/${s2.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "重要周报", pinned: true }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patched = (await patchRes.json()) as {
+        session: { title: string; pinnedAt: number | null };
+      };
+      expect(patched.session.title).toBe("重要周报");
+      expect(patched.session.pinnedAt).not.toBeNull();
+
+      // 发起回合触发默认标题自动生成 + 运行中删除返回 409
+      const turnRes = await app.request(`/api/sessions/${defaultSession.id}/turns`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "帮我整理本周 TikTok 涨粉复盘" }),
+      });
+      expect(turnRes.status).toBe(202);
+
+      const delBusy = await app.request(`/api/sessions/${defaultSession.id}`, {
+        method: "DELETE",
+      });
+      expect(delBusy.status).toBe(409);
+
+      // 结束回合后验证自动命名 & 允许删除
+      gate.release?.();
+      await new Promise((r) => setTimeout(r, 40));
+
+      const listAfter = (await (
+        await app.request(`/api/workspaces/${workspace.id}/sessions`)
+      ).json()) as { sessions: Array<{ id: string; title: string; pinnedAt: number | null }> };
+      expect(listAfter.sessions[0]?.id).toBe(s2.id); // 置顶排第一
+      const renamedDefault = listAfter.sessions.find((s) => s.id === defaultSession.id);
+      expect(renamedDefault?.title).toContain("TikTok");
+
+      const delOk = await app.request(`/api/sessions/${defaultSession.id}`, {
+        method: "DELETE",
+      });
+      expect(delOk.status).toBe(200);
+    } finally {
+      gate.release?.();
       db.close();
     }
   });

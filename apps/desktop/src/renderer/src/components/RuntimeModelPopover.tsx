@@ -4,17 +4,43 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import lumiLogoUrl from "../assets/lumi-logo.png";
 import type { DaemonHealth } from "../lib/daemon.ts";
 
+const RUNTIME_CATALOG_KEY = "lumi.runtime.catalog.v1";
+
+function loadPersistedCatalog(): Partial<Record<EngineKind, SessionRuntimeState>> {
+  try {
+    const raw = window.localStorage.getItem(RUNTIME_CATALOG_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Partial<Record<EngineKind, SessionRuntimeState>>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePersistedCatalog(data: Partial<Record<EngineKind, SessionRuntimeState>>): void {
+  try {
+    window.localStorage.setItem(RUNTIME_CATALOG_KEY, JSON.stringify(data));
+  } catch {
+    // 忽略配额限制
+  }
+}
+
 interface RuntimeModelPopoverProps {
   activeEngine: EngineKind;
   activePiModelId: string;
   health: DaemonHealth | null;
   runtimeState: SessionRuntimeState | null;
+  catalogs?: Partial<Record<EngineKind, SessionRuntimeState>>;
   loadingRuntimeState: boolean;
   onSelectEngine: (engine: EngineKind) => void;
   onSelectModel: (engine: EngineKind, modelValue: string) => void;
+  onSelectEngineAndModel?: (engine: EngineKind, modelValue: string) => void;
   onSelectEffort: (effortValue: string) => void;
   onRefresh: () => void;
-  fetchModelsForEngine: (engine: EngineKind) => Promise<SessionRuntimeState | null>;
+  fetchModelsForEngine: (
+    engine: EngineKind,
+    refresh?: boolean,
+  ) => Promise<SessionRuntimeState | null>;
 }
 
 const PI_DEFAULT_MODELS: RuntimeOptionChoice[] = [
@@ -135,9 +161,11 @@ export function RuntimeModelPopover({
   activePiModelId,
   health,
   runtimeState,
+  catalogs,
   loadingRuntimeState,
   onSelectEngine,
   onSelectModel,
+  onSelectEngineAndModel,
   onSelectEffort,
   onRefresh,
   fetchModelsForEngine,
@@ -148,7 +176,7 @@ export function RuntimeModelPopover({
   const [refreshing, setRefreshing] = useState(false);
   const [cachedStates, setCachedStates] = useState<
     Partial<Record<EngineKind, SessionRuntimeState>>
-  >({});
+  >(() => loadPersistedCatalog());
   const [loadingTab, setLoadingTab] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -157,8 +185,28 @@ export function RuntimeModelPopover({
   }, [activeEngine]);
 
   useEffect(() => {
-    if (runtimeState) {
-      setCachedStates((prev) => ({ ...prev, [runtimeState.engineKind]: runtimeState }));
+    if (!catalogs) return;
+    const entries = Object.entries(catalogs).filter((e): e is [EngineKind, SessionRuntimeState] =>
+      Boolean(e[1]?.models?.length),
+    );
+    if (entries.length === 0) return;
+    setCachedStates((prev) => {
+      const next = { ...prev };
+      for (const [k, v] of entries) {
+        next[k] = v;
+      }
+      savePersistedCatalog(next);
+      return next;
+    });
+  }, [catalogs]);
+
+  useEffect(() => {
+    if (runtimeState && runtimeState.models.length > 0) {
+      setCachedStates((prev) => {
+        const next = { ...prev, [runtimeState.engineKind]: runtimeState };
+        savePersistedCatalog(next);
+        return next;
+      });
     }
   }, [runtimeState]);
 
@@ -196,9 +244,13 @@ export function RuntimeModelPopover({
     if (cachedStates[kind]?.models.length) return;
     setLoadingTab(true);
     try {
-      const st = await fetchModelsForEngine(kind);
-      if (st) {
-        setCachedStates((prev) => ({ ...prev, [kind]: st }));
+      const st = await fetchModelsForEngine(kind, false);
+      if (st && st.models.length > 0) {
+        setCachedStates((prev) => {
+          const next = { ...prev, [kind]: st };
+          savePersistedCatalog(next);
+          return next;
+        });
       }
     } finally {
       setLoadingTab(false);
@@ -275,8 +327,14 @@ export function RuntimeModelPopover({
     try {
       onRefresh();
       if (browsingEngine !== "pi" && cliAvailMap.get(browsingEngine)) {
-        const st = await fetchModelsForEngine(browsingEngine);
-        if (st) setCachedStates((prev) => ({ ...prev, [browsingEngine]: st }));
+        const st = await fetchModelsForEngine(browsingEngine, true);
+        if (st && st.models.length > 0) {
+          setCachedStates((prev) => {
+            const next = { ...prev, [browsingEngine]: st };
+            savePersistedCatalog(next);
+            return next;
+          });
+        }
       }
     } finally {
       setTimeout(() => setRefreshing(false), 300);
@@ -373,11 +431,15 @@ export function RuntimeModelPopover({
                         key={`${engine}:${model.value}`}
                         type="button"
                         onClick={() => {
-                          if (engine !== activeEngine) {
-                            onSelectEngine(engine);
-                          }
-                          if (model.value !== "default" || browsingState?.models.length) {
-                            onSelectModel(engine, model.value);
+                          if (onSelectEngineAndModel) {
+                            onSelectEngineAndModel(engine, model.value);
+                          } else {
+                            if (engine !== activeEngine) {
+                              onSelectEngine(engine);
+                            }
+                            if (model.value !== "default" || browsingState?.models.length) {
+                              onSelectModel(engine, model.value);
+                            }
                           }
                           setQuery("");
                           setOpen(false);

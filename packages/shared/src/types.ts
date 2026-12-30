@@ -133,6 +133,8 @@ export interface SessionDto {
   engineKind: EngineKind;
   externalSessionId: string | null;
   parentSessionId: string | null;
+  pinnedAt?: number | null;
+  kind?: "chat" | "task";
   createdAt: number;
   updatedAt: number;
 }
@@ -225,17 +227,69 @@ export const PUBLISH_PLATFORMS = [
   "facebook",
   "threads",
   "x",
+  "pinterest",
+  "linkedin",
 ] as const;
 export type PublishPlatform = (typeof PUBLISH_PLATFORMS)[number];
 
-export const publishPayloadSchema = z.object({
-  platforms: z.array(z.enum(PUBLISH_PLATFORMS)).min(1),
-  title: z.string().trim().min(1).max(300),
-  caption: z.string().trim().max(5000).default(""),
-  mediaPaths: z.array(z.string().trim().min(1)).default([]),
-  hashtags: z.array(z.string().trim().min(1)).default([]),
-  scheduledAt: z.string().datetime().optional(),
+export const publishMediaItemSchema = z.object({
+  localPath: z.string().trim().min(1).optional(),
+  assetId: z.string().trim().min(1).optional(),
+  url: z.string().trim().min(1).optional(),
+  kind: z.enum(["image", "video", "document"]),
+  name: z.string().trim().optional(),
+  bytes: z.number().nonnegative().nullable().optional(),
+  width: z.number().positive().nullable().optional(),
+  height: z.number().positive().nullable().optional(),
+  durationSec: z.number().positive().nullable().optional(),
 });
+export type LocalPublishMediaItem = z.infer<typeof publishMediaItemSchema>;
+
+export const publishTargetSchema = z.object({
+  connectionId: z.string().trim().min(1),
+  platform: z.string().trim().min(1),
+  handle: z.string().trim().optional(),
+  title: z.string().trim().optional(),
+  body: z.string().optional(),
+  hashtags: z.array(z.string()).optional(),
+  scheduleAt: z.string().nullable().optional(),
+  options: z.record(z.string(), z.unknown()).optional(),
+});
+export type LocalPublishTarget = z.infer<typeof publishTargetSchema>;
+
+export const preflightWarnSchema = z.object({
+  code: z.string().min(1),
+  level: z.enum(["block", "warn"]),
+  message: z.string().min(1),
+  connectionId: z.string().optional(),
+  platform: z.string().optional(),
+});
+export type LocalPreflightWarn = z.infer<typeof preflightWarnSchema>;
+
+export const publishPayloadSchema = z
+  .object({
+    platforms: z.array(z.enum(PUBLISH_PLATFORMS)).optional(),
+    targets: z.array(publishTargetSchema).optional(),
+    title: z.string().trim().max(300).optional(),
+    body: z.string().max(10_000).optional(),
+    caption: z.string().max(10_000).optional(),
+    media: z.array(publishMediaItemSchema).optional(),
+    mediaPaths: z.array(z.string().trim().min(1)).default([]),
+    hashtags: z.array(z.string().trim().min(1)).default([]),
+    coverPath: z.string().trim().min(1).nullable().optional(),
+    coverLocalPath: z.string().trim().min(1).nullable().optional(),
+    coverUrl: z.string().trim().min(1).nullable().optional(),
+    scheduleAt: z.string().nullable().optional(),
+    scheduledAt: z.string().optional(),
+    why: z.string().trim().max(1000).optional(),
+    preflightWarns: z.array(preflightWarnSchema).optional(),
+  })
+  .refine(
+    (v) =>
+      (Array.isArray(v.targets) && v.targets.length > 0) ||
+      (Array.isArray(v.platforms) && v.platforms.length > 0),
+    { message: "至少需要指定一个目标平台或账号" },
+  );
 export type PublishPayload = z.infer<typeof publishPayloadSchema>;
 
 export const commentReplyPayloadSchema = z.object({
@@ -288,7 +342,7 @@ export interface LocalMediaItem {
   path: string;
   relativePath: string;
   name: string;
-  kind: "video" | "image" | "audio" | "subtitle";
+  kind: "video" | "image" | "audio" | "subtitle" | "document";
   sizeBytes: number;
   modifiedAt: number;
   durationSec?: number;

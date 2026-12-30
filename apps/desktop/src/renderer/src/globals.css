@@ -215,7 +215,14 @@ body {
   -webkit-app-region: drag;
 }
 
-.titlebar-no-drag {
+.titlebar-no-drag,
+.titlebar-drag button,
+.titlebar-drag a,
+.titlebar-drag input,
+.titlebar-drag select,
+.titlebar-drag textarea,
+.titlebar-drag [role="button"],
+.titlebar-drag [role="switch"] {
   -webkit-app-region: no-drag;
 }
 

@@ -1490,6 +1490,8 @@ export interface TaskItem {
   sessionMode?: TaskSessionMode;
   overlapPolicy?: TaskOverlapPolicy;
   deliveryPolicy?: TaskDeliveryPolicy;
+  engineKind?: string | null;
+  modelId?: string | null;
   checkpoint?: TaskCheckpoint | null;
   lastRunId?: string | null;
   lastRunStatus?: TaskRunStatus | null;
@@ -1517,6 +1519,8 @@ export interface CreateTaskPayload {
   sessionMode?: TaskSessionMode;
   overlapPolicy?: TaskOverlapPolicy;
   deliveryPolicy?: Partial<TaskDeliveryPolicy>;
+  engineKind?: string | null;
+  modelId?: string | null;
   disabledTools?: string[];
   subscriptions?: string[];
   initialState?: Record<string, unknown>;
@@ -1533,6 +1537,8 @@ export interface UpdateTaskPayload {
   sessionMode?: TaskSessionMode;
   overlapPolicy?: TaskOverlapPolicy;
   deliveryPolicy?: Partial<TaskDeliveryPolicy>;
+  engineKind?: string | null;
+  modelId?: string | null;
 }
 
 export const tasksApi = {

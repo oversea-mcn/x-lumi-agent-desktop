@@ -94,7 +94,24 @@ export class PiLumiEngine implements LumiAgentEngine {
               reason: `发布签核参数不合法: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
             };
           }
-          const summary = `发布到 ${parsed.data.platforms.join(", ")}：${parsed.data.title}`;
+          const targetLabels =
+            parsed.data.targets && parsed.data.targets.length > 0
+              ? parsed.data.targets.map((t) =>
+                  t.handle ? `${t.platform}(${t.handle})` : t.platform,
+                )
+              : (parsed.data.platforms ?? []);
+          const headline =
+            parsed.data.title ||
+            parsed.data.body
+              ?.split(/\r?\n/)
+              .find((l) => l.trim())
+              ?.slice(0, 40) ||
+            parsed.data.caption
+              ?.split(/\r?\n/)
+              .find((l) => l.trim())
+              ?.slice(0, 40) ||
+            "发布内容";
+          const summary = `发布到 ${targetLabels.join("、")}：${headline}`;
           const created = await request.approvals.createPublishApproval({
             workspaceId: request.workspaceId,
             sessionId: request.sessionId,

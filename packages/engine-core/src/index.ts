@@ -106,6 +106,11 @@ export interface LumiAgentEngine {
     patch: { model?: string; effort?: string },
     options?: { externalSessionId?: string | null; mcpServers?: McpHttpServerConfig[] },
   ): Promise<SessionRuntimeState>;
+  /** 仅探测并缓存该运行时可用模型清单（绝不创建业务会话、不挂载云端 MCP）。 */
+  probeModelCatalog?(opts?: {
+    refresh?: boolean;
+    workspaceDir?: string;
+  }): Promise<SessionRuntimeState | null>;
 }
 
 export interface WslEnvironmentInfo {

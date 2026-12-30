@@ -11,27 +11,47 @@ import type {
 import {
   ArrowUp,
   AtSign,
+  CornerUpLeft,
+  FilePlus2,
   FileText,
+  Film,
+  Folder,
   FolderOpen,
+  FolderPlus,
+  Loader2,
   PanelLeft,
   PanelRight,
+  Paperclip,
   Play,
-  Plus,
+  RotateCcw,
   Slash,
   Square,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type ClipboardEvent,
+  type DragEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { clearSlashSkillsCache } from "@/components/chat/slash-skill-picker";
 import { PlatformIcon } from "@/components/platform-icon";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   type Workspace as CloudWorkspace,
   type Me,
+  skillsApi,
   type TenantQuota,
   tenantApi,
   workspacesApi,
 } from "@/lib/api";
+import { useUiStore } from "@/store/ui";
 import { AccountsView as WebAccountsView } from "@/views/accounts-view";
 import { AnalyticsView as WebAnalyticsView } from "@/views/data-view";
 import { OnboardingView as WebOnboardingView } from "@/views/onboarding-view";
@@ -57,9 +77,11 @@ import { type MainViewKind, WorkspaceSidebar } from "./components/WorkspaceSideb
 import {
   type ApprovalItem,
   type DaemonHealth,
+  type DefaultRuntimeConfig,
   daemonApi,
   getDaemonBaseUrlSnapshot,
   type HostStatusInfo,
+  type LocalAttachmentItem,
   type LumiCloudAccount,
   type MessageItem,
   type ProviderItem,
@@ -69,10 +91,79 @@ import {
 } from "./lib/daemon.ts";
 
 const ONBOARDING_DONE_KEY = "lumi.onboarding.completed.v2";
-const THEME_KEY = "lumi.theme.v1";
 const EXEC_TARGET_KEY = "lumi.execution.target.v1";
 const EXEC_DISTRO_KEY = "lumi.execution.distro.v1";
 const CLOUD_WS_KEY = "lumi.cloud.workspace.v1";
+const INSPECTOR_OPEN_KEY = "lumi.inspector.open.v1";
+const LAST_RUNTIME_KEY = "lumi.last.runtime.v1";
+const MAX_QUEUED_PROMPTS = 3;
+
+interface SavedRuntimePreference {
+  engineKind?: EngineKind;
+  models?: Partial<Record<EngineKind, { model?: string; effort?: string }>>;
+}
+
+function readSavedRuntimePreference(): SavedRuntimePreference {
+  try {
+    const raw = window.localStorage.getItem(LAST_RUNTIME_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as SavedRuntimePreference;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSavedRuntimePreference(patch: {
+  engineKind?: EngineKind;
+  modelForEngine?: { engineKind: EngineKind; model?: string; effort?: string };
+}): void {
+  try {
+    const prev = readSavedRuntimePreference();
+    const nextModels = { ...(prev.models ?? {}) };
+    if (patch.modelForEngine) {
+      const { engineKind, model, effort } = patch.modelForEngine;
+      nextModels[engineKind] = {
+        ...(nextModels[engineKind] ?? {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+      };
+    }
+    const next: SavedRuntimePreference = {
+      engineKind: patch.engineKind ?? prev.engineKind,
+      models: nextModels,
+    };
+    window.localStorage.setItem(LAST_RUNTIME_KEY, JSON.stringify(next));
+  } catch {
+    // 忽略存储异常
+  }
+}
+
+const EMPTY_SESSIONS: SessionDto[] = [];
+
+const STARTER_CARDS = [
+  {
+    title: "改写多平台社媒文案",
+    desc: "把核心卖点拆成 TikTok、Instagram、X 合规发布稿",
+    prompt:
+      "/platform_adapter 结合品牌知识库，把这份卖点改写成 TikTok、Instagram 和 X 的发布文案：",
+  },
+  {
+    title: "本地视频拆解与剪辑",
+    desc: "直接扫描本地文件夹原片并输出成片，不上传原片",
+    prompt: "/reels_scripting 扫描本机素材目录里的视频，结合品牌知识库给出剪辑与口播方案",
+  },
+  {
+    title: "合规体检 + 本机签核",
+    desc: "检查画幅、违禁词并生成发布签核卡，签字再发",
+    prompt: "/publishing 核对本地成片规格与违禁词，检查通过后生成待签核发布卡",
+  },
+  {
+    title: "评论与数据复盘",
+    desc: "结合账号表现给出下周高转化选题方向",
+    prompt: "结合品牌知识库和近期账号表现，输出下周 5 条高转化短视频选题",
+  },
+];
 
 function formatCompactTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -133,13 +224,20 @@ function ContextRing({
 }
 
 export function App() {
-  // 默认浅色主题（1:1 还原 x-lumi-agent 云端版视觉，可在左下角个人菜单切换深色）
-  const [theme, setTheme] = useState<"light" | "dark">(() =>
-    window.localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light",
-  );
+  const theme = useUiStore((s) => s.theme);
+  const setTheme = useUiStore((s) => s.setTheme);
+  const setResolvedDark = useUiStore((s) => s.setResolvedDark);
   const [activeView, setActiveView] = useState<MainViewKind>("chat");
+  const activeViewRef = useRef<MainViewKind>(activeView);
+  activeViewRef.current = activeView;
   const [leftOpen, setLeftOpen] = useState(true);
-  const [rightOpen, setRightOpen] = useState(true);
+  const [rightOpen, setRightOpen] = useState<boolean>(
+    () => window.localStorage.getItem(INSPECTOR_OPEN_KEY) !== "0",
+  );
+
+  useEffect(() => {
+    window.localStorage.setItem(INSPECTOR_OPEN_KEY, rightOpen ? "1" : "0");
+  }, [rightOpen]);
 
   const [showOnboarding, setShowOnboarding] = useState(
     () => window.localStorage.getItem(ONBOARDING_DONE_KEY) !== "1",
@@ -173,18 +271,37 @@ export function App() {
   }, []);
   const [providers, setProviders] = useState<ProviderItem[]>([]);
   const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [cloudCustomSkills, setCloudCustomSkills] = useState<SkillItem[]>([]);
   const [hasLumipathToken, setHasLumipathToken] = useState(false);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceDto[]>([]);
+  const workspacesRef = useRef<WorkspaceDto[]>(workspaces);
+  workspacesRef.current = workspaces;
   const [sessionsByWs, setSessionsByWs] = useState<Record<string, SessionDto[]>>({});
   const [selectedWsId, setSelectedWsId] = useState<string | null>(null);
+  const selectedWsIdRef = useRef<string | null>(selectedWsId);
+  selectedWsIdRef.current = selectedWsId;
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
+  selectedSessionIdRef.current = selectedSessionId;
+  const [sessionUnreadStatus, setSessionUnreadStatus] = useState<
+    Record<string, "completed" | "failed">
+  >({});
+  const lastUserPromptRef = useRef<Record<string, string>>({});
 
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [mediaItems, setMediaItems] = useState<LocalMediaItem[]>([]);
   const [localApprovals, setLocalApprovals] = useState<ApprovalItem[]>([]);
 
-  const [activeEngine, setActiveEngine] = useState<EngineKind>("pi");
+  const [activeEngine, setActiveEngine] = useState<EngineKind>(
+    () => readSavedRuntimePreference().engineKind ?? "pi",
+  );
+  const [defaultRuntime, setDefaultRuntime] = useState<DefaultRuntimeConfig>({
+    engineKind: "pi",
+    modelId: null,
+  });
+  const defaultRuntimeRef = useRef(defaultRuntime);
+  defaultRuntimeRef.current = defaultRuntime;
   const [executionTarget, setExecutionTarget] = useState<ExecutionTarget>(() =>
     window.localStorage.getItem(EXEC_TARGET_KEY) === "wsl" ? "wsl" : "local",
   );
@@ -194,14 +311,26 @@ export function App() {
   const [activeProvider, setActiveProvider] = useState<ByokProviderId>("openrouter");
   const [activeModelId, setActiveModelId] = useState("deepseek/deepseek-v4.1-flash-1214");
   const [runtimeState, setRuntimeState] = useState<SessionRuntimeState | null>(null);
+  const [runtimeCatalogs, setRuntimeCatalogs] = useState<
+    Partial<Record<EngineKind, SessionRuntimeState>>
+  >({});
+  const runtimeCatalogsRef = useRef(runtimeCatalogs);
+  runtimeCatalogsRef.current = runtimeCatalogs;
   const [loadingRuntimeState, setLoadingRuntimeState] = useState(false);
+  const skipNextRuntimeFetchRef = useRef(false);
 
   const [inputText, setInputText] = useState("");
   const [showSkillPalette, setShowSkillPalette] = useState(false);
+  const [skillActiveIdx, setSkillActiveIdx] = useState(0);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionMatch, setMentionMatch] = useState<AtMentionMatch | null>(null);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
   const [attachedMentions, setAttachedMentions] = useState<MentionOption[]>([]);
+  const [attachingFiles, setAttachingFiles] = useState(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const dragDepthRef = useRef(0);
+  const filePickerFallbackRef = useRef<HTMLInputElement | null>(null);
   const mentionItemsRef = useRef<MentionOption[]>([]);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -225,15 +354,49 @@ export function App() {
   const unsubRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    const root = document.documentElement;
-    if (theme === "dark") {
-      root.classList.add("dark");
-    } else {
-      root.classList.remove("dark");
-    }
-    window.localStorage.setItem(THEME_KEY, theme);
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const isDark = theme === "dark" || (theme === "system" && mq.matches);
+      document.documentElement.classList.toggle("dark", isDark);
+      setResolvedDark(isDark);
+    };
+    apply();
     void window.lumiDesktop?.setTheme(theme);
-  }, [theme]);
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [theme, setResolvedDark]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        const key = e.key.toLowerCase();
+        if (key === "b") {
+          e.preventDefault();
+          setLeftOpen((v) => !v);
+        } else if (key === "l") {
+          e.preventDefault();
+          setRightOpen((v) => !v);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const resetChatEphemeralState = useCallback(() => {
+    setInputText("");
+    setAttachedMentions([]);
+    queuedPromptsRef.current = [];
+    setQueuedPrompts([]);
+    setActionNotice(null);
+    setMentionOpen(false);
+    setMentionMatch(null);
+    setShowSkillPalette(false);
+    setSkillActiveIdx(0);
+    setStreamingText("");
+    setStreamingThinking("");
+    setToolTraces([]);
+  }, []);
 
   useEffect(() => {
     void resolveDaemonBaseUrl();
@@ -305,10 +468,16 @@ export function App() {
     }
   }, [cloudWorkspaces, selectedCloudWsId]);
 
-  const handleSelectCloudWs = useCallback((id: string) => {
-    setSelectedCloudWsId(id);
-    window.localStorage.setItem(CLOUD_WS_KEY, id);
-  }, []);
+  const handleSelectCloudWs = useCallback(
+    (id: string) => {
+      if (id !== selectedCloudWsId) {
+        resetChatEphemeralState();
+      }
+      setSelectedCloudWsId(id);
+      window.localStorage.setItem(CLOUD_WS_KEY, id);
+    },
+    [selectedCloudWsId, resetChatEphemeralState],
+  );
 
   const handleCloudWsCreated = useCallback((ws: CloudWorkspace) => {
     setExtraCloudWorkspaces((prev) => (prev.some((x) => x.id === ws.id) ? prev : [...prev, ws]));
@@ -364,6 +533,17 @@ export function App() {
   useEffect(() => {
     if (lumiAccount?.signedIn) {
       void loadCloudQuota(false);
+      void skillsApi
+        .list(null)
+        .then((res) => {
+          const custom = (res.custom ?? [])
+            .filter((s) => s.enabled)
+            .map((s) => ({ name: s.slug, description: s.description || s.title }));
+          setCloudCustomSkills(custom);
+        })
+        .catch(() => setCloudCustomSkills([]));
+    } else {
+      setCloudCustomSkills([]);
     }
   }, [lumiAccount?.signedIn, loadCloudQuota]);
 
@@ -402,10 +582,17 @@ export function App() {
         );
         setSessionsByWs((prev) => ({ ...prev, [workspace.id]: sessions }));
         setSelectedWsId(workspace.id);
-        const firstSes = sessions[0]?.id ?? null;
-        setSelectedSessionId((prev) =>
-          prev && sessions.some((s) => s.id === prev) ? prev : firstSes,
-        );
+        const firstSes = sessions[0] ?? null;
+        setSelectedSessionId((prev) => {
+          const kept = prev ? sessions.find((s) => s.id === prev) : null;
+          const targetSes = kept ?? firstSes;
+          const nextEngine =
+            targetSes?.engineKind ??
+            workspace.defaultEngine ??
+            defaultRuntimeRef.current.engineKind;
+          if (nextEngine) setActiveEngine(nextEngine);
+          return targetSes?.id ?? null;
+        });
       })
       .catch(() => {});
     void refreshLocalApprovals(activeCloudWorkspace.id);
@@ -414,49 +601,68 @@ export function App() {
     };
   }, [lumiAccount?.signedIn, activeCloudWorkspace, refreshLocalApprovals]);
 
-  const handleChangeLocalDir = async () => {
-    if (!selectedWsId) return;
+  const handleChangeLocalDir = useCallback(async () => {
+    const wsId = selectedWsIdRef.current;
+    if (!wsId) return;
     const picked = await window.lumiDesktop?.pickDirectory();
     if (!picked) return;
     try {
-      const { workspace } = await daemonApi.updateWorkspace(selectedWsId, { rootDir: picked });
+      const { workspace } = await daemonApi.updateWorkspace(wsId, { rootDir: picked });
       setWorkspaces((prev) => prev.map((w) => (w.id === workspace.id ? workspace : w)));
-      const media = await daemonApi.listWorkspaceMedia(workspace.id);
+      const media = await daemonApi.listWorkspaceMedia(workspace.id, true);
       setMediaItems(media.items);
       showToast(`已绑定本地素材目录：${workspace.rootDir}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "更换素材目录失败");
     }
-  };
+  }, [showToast]);
+
+  const handleLocalApprovalUpdated = useCallback((updated: ApprovalItem) => {
+    setLocalApprovals((prev) =>
+      prev.some((a) => a.id === updated.id)
+        ? prev.map((a) => (a.id === updated.id ? updated : a))
+        : [updated, ...prev],
+    );
+  }, []);
+
+  const currentSessionApprovals = useMemo(
+    () =>
+      localApprovals.filter(
+        (a) =>
+          (!selectedWsId || a.workspaceId === selectedWsId) &&
+          (!selectedSessionId || a.sessionId === selectedSessionId),
+      ),
+    [localApprovals, selectedWsId, selectedSessionId],
+  );
 
   // 发布签核卡只走本机签核；只有在人点击「签字发布」那一步才触发发布执行（不提前上传 OSS）
-  const handleLocalApprovalAction = async (
-    card: ApprovalItem,
-    action: "sign" | "reject" | "retry",
-  ) => {
-    try {
-      const res =
-        action === "sign"
-          ? await daemonApi.signApproval(card.id, card.version)
-          : action === "reject"
-            ? await daemonApi.rejectApproval(card.id, card.version)
-            : await daemonApi.retryApproval(card.id, card.version);
-      setLocalApprovals((prev) => prev.map((a) => (a.id === card.id ? res.approval : a)));
-      if (res.approval.errorMessage) {
-        showToast(res.approval.errorMessage);
-      } else {
-        showToast(
+  const handleLocalApprovalAction = useCallback(
+    async (card: ApprovalItem, action: "sign" | "reject" | "retry") => {
+      try {
+        const res =
           action === "sign"
-            ? "已签字并提交发布"
+            ? await daemonApi.signApproval(card.id, card.version)
             : action === "reject"
-              ? "已拒绝签核卡"
-              : "已重新提交发布",
-        );
+              ? await daemonApi.rejectApproval(card.id, card.version)
+              : await daemonApi.retryApproval(card.id, card.version);
+        setLocalApprovals((prev) => prev.map((a) => (a.id === card.id ? res.approval : a)));
+        if (res.approval.errorMessage) {
+          showToast(res.approval.errorMessage);
+        } else {
+          showToast(
+            action === "sign"
+              ? "已签字并提交发布"
+              : action === "reject"
+                ? "已拒绝签核卡"
+                : "已重新提交发布",
+          );
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "操作失败");
       }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "操作失败");
-    }
-  };
+    },
+    [showToast],
+  );
 
   const allSessionsMap = useMemo(() => {
     const map = new Map<string, SessionDto>();
@@ -466,7 +672,19 @@ export function App() {
     return map;
   }, [sessionsByWs]);
 
-  // `/` 斜杠技能过滤匹配
+  const allSkills = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: SkillItem[] = [];
+    for (const s of [...cloudCustomSkills, ...skills]) {
+      if (!seen.has(s.name)) {
+        seen.add(s.name);
+        merged.push(s);
+      }
+    }
+    return merged;
+  }, [cloudCustomSkills, skills]);
+
+  // `/` 斜杠技能过滤匹配（不匹配 `/usr/local/bin` 等多段路径）
   const slashQuery = useMemo(() => {
     if (!inputText.startsWith("/")) return null;
     const m = /^\/([a-zA-Z0-9_-]*)$/.exec(inputText);
@@ -475,11 +693,14 @@ export function App() {
 
   const filteredSkills = useMemo(() => {
     const q = slashQuery ?? "";
-    if (!q) return skills.slice(0, 10);
-    return skills
+    if (!q) return allSkills.slice(0, 12);
+    return allSkills
       .filter((s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
-      .slice(0, 10);
-  }, [skills, slashQuery]);
+      .slice(0, 12);
+  }, [allSkills, slashQuery]);
+
+  const safeSkillIdx =
+    filteredSkills.length > 0 ? Math.min(skillActiveIdx, filteredSkills.length - 1) : 0;
 
   const refreshBootstrap = useCallback(async () => {
     try {
@@ -489,14 +710,18 @@ export function App() {
         setExecutionTarget(hs.activeTarget);
         if (hs.activeDistro) setWslDistro(hs.activeDistro);
       }
-      const [h, p, wsRes, skl, acc] = await Promise.all([
+      const [h, p, wsRes, skl, acc, defRt] = await Promise.all([
         daemonApi.getHealth(),
         daemonApi.getProviders(),
         daemonApi.listWorkspaces(),
         daemonApi.listSkills(),
         daemonApi.getLumiAccount(),
+        daemonApi
+          .getDefaultRuntime()
+          .catch(() => ({ engineKind: "pi" as EngineKind, modelId: null })),
       ]);
       setHealth(h);
+      setDefaultRuntime(defRt);
       if (h.wsl?.defaultDistro && !wslDistro) {
         setWslDistro(h.wsl.defaultDistro);
       }
@@ -506,6 +731,24 @@ export function App() {
       setSkills(skl.skills);
       setLumiAccount(acc);
       setDaemonError(null);
+
+      // 异步拉取全局持久化模型目录（秒回；若有后台预热中的引擎，5s 后再静默同步一次）
+      void daemonApi
+        .getRuntimeCatalog()
+        .then((catRes) => {
+          setRuntimeCatalogs((prev) => ({ ...prev, ...catRes.catalogs }));
+          if (catRes.warming.length > 0) {
+            window.setTimeout(() => {
+              void daemonApi
+                .getRuntimeCatalog()
+                .then((retryRes) =>
+                  setRuntimeCatalogs((prev) => ({ ...prev, ...retryRes.catalogs })),
+                )
+                .catch(() => {});
+            }, 5_000);
+          }
+        })
+        .catch(() => {});
 
       const sesPairs = await Promise.all(
         wsRes.workspaces.map(async (w) => {
@@ -519,48 +762,128 @@ export function App() {
       }
       setSessionsByWs(nextMap);
 
+      const liveSelectedWsId = selectedWsIdRef.current;
       const validSelected =
-        selectedWsId && wsRes.workspaces.some((w) => w.id === selectedWsId) ? selectedWsId : null;
+        liveSelectedWsId && wsRes.workspaces.some((w) => w.id === liveSelectedWsId)
+          ? liveSelectedWsId
+          : null;
       if (!validSelected) {
-        const firstWs = wsRes.workspaces[0] ?? null;
-        setSelectedWsId(firstWs?.id ?? null);
-        const firstSes = firstWs ? (nextMap[firstWs.id]?.[0] ?? null) : null;
-        setSelectedSessionId(firstSes?.id ?? null);
+        // 已登录云端时，优先选与当前云端空间匹配的本机绑定空间，避免误落到旧的「WSL 工作区」导致会话/素材/云端 MCP 错位
+        const savedCloudWsId = window.localStorage.getItem(CLOUD_WS_KEY);
+        const preferredCloudId =
+          acc.signedIn && savedCloudWsId && acc.workspaces.some((w) => w.id === savedCloudWsId)
+            ? savedCloudWsId
+            : acc.signedIn
+              ? (acc.workspaces[0]?.id ?? null)
+              : null;
+        const matchedCloudLocal = preferredCloudId
+          ? (wsRes.workspaces.find((w) => w.id === preferredCloudId) ?? null)
+          : null;
+        if (matchedCloudLocal) {
+          setSelectedWsId(matchedCloudLocal.id);
+          const firstSes = nextMap[matchedCloudLocal.id]?.[0] ?? null;
+          setSelectedSessionId(firstSes?.id ?? null);
+          setActiveEngine(
+            firstSes?.engineKind ?? matchedCloudLocal.defaultEngine ?? defRt.engineKind,
+          );
+          setActiveProvider(matchedCloudLocal.defaultModel.provider);
+          setActiveModelId(
+            defRt.engineKind === "pi" && defRt.modelId
+              ? defRt.modelId
+              : matchedCloudLocal.defaultModel.modelId,
+          );
+        } else if (!preferredCloudId) {
+          const firstWs = wsRes.workspaces[0] ?? null;
+          setSelectedWsId(firstWs?.id ?? null);
+          const firstSes = firstWs ? (nextMap[firstWs.id]?.[0] ?? null) : null;
+          setSelectedSessionId(firstSes?.id ?? null);
+          if (firstWs) {
+            setActiveEngine(firstSes?.engineKind ?? firstWs.defaultEngine ?? defRt.engineKind);
+            setActiveProvider(firstWs.defaultModel.provider);
+            setActiveModelId(
+              defRt.engineKind === "pi" && defRt.modelId
+                ? defRt.modelId
+                : firstWs.defaultModel.modelId,
+            );
+          } else {
+            setActiveEngine(defRt.engineKind);
+          }
+        } else {
+          setActiveEngine(defRt.engineKind);
+        }
+      } else {
+        const currentWs = wsRes.workspaces.find((w) => w.id === validSelected);
+        const currentSes = (nextMap[validSelected] ?? []).find(
+          (s) => s.id === selectedSessionIdRef.current,
+        );
+        const resolvedEngine =
+          currentSes?.engineKind ?? currentWs?.defaultEngine ?? defRt.engineKind;
+        if (resolvedEngine) setActiveEngine(resolvedEngine);
       }
     } catch (err) {
       setDaemonError(
         err instanceof Error ? `本机服务尚未启动：${err.message}` : "本机服务尚未启动",
       );
     }
-  }, [selectedWsId, wslDistro]);
+  }, [wslDistro]);
 
-  // 首次启动若上次记住的环境是 WSL，自动切到 WSL 原生 Daemon
+  const connectPreferredHostAndBootstrap = useCallback(async () => {
+    const savedTarget = window.localStorage.getItem(EXEC_TARGET_KEY);
+    const savedDistro = window.localStorage.getItem(EXEC_DISTRO_KEY);
+    const currentStatus = window.lumiDesktop
+      ? await daemonApi.getHostStatus().catch(() => null)
+      : null;
+    const shouldUseWsl =
+      Boolean(window.lumiDesktop) &&
+      (savedTarget === "wsl" || (!savedTarget && currentStatus?.activeTarget === "wsl"));
+    if (shouldUseWsl) {
+      const targetDistro = savedDistro ?? currentStatus?.activeDistro ?? null;
+      setSwitchingHost(true);
+      try {
+        let st: HostStatusInfo | null = null;
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            st = await daemonApi.switchHost("wsl", targetDistro);
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (attempt === 0) {
+              await new Promise((r) => setTimeout(r, 1500));
+            }
+          }
+        }
+        if (st) {
+          setHostStatus(st);
+          setExecutionTarget(st.activeTarget);
+          setWslDistro(st.activeDistro);
+          window.localStorage.setItem(EXEC_TARGET_KEY, st.activeTarget);
+          if (st.activeDistro) window.localStorage.setItem(EXEC_DISTRO_KEY, st.activeDistro);
+          await refreshBootstrap();
+        } else {
+          // 绝不静默切回 Windows 本机（会导致工作区/默认运行时错乱），保留 WSL 偏好并提示重试
+          setExecutionTarget("wsl");
+          setDaemonError(
+            lastErr instanceof Error
+              ? `WSL 后台服务启动超时：${lastErr.message}`
+              : "WSL 后台服务未就绪，请点击重试连接",
+          );
+        }
+      } finally {
+        setSwitchingHost(false);
+      }
+      return;
+    }
+    await refreshBootstrap();
+  }, [refreshBootstrap]);
+
+  // 首次启动若上次记住的环境是 WSL，自动连回 WSL 原生 Daemon（绝不静默回退到 Windows）
   const hostInitRef = useRef(false);
   useEffect(() => {
     if (hostInitRef.current) return;
     hostInitRef.current = true;
-    const savedTarget = window.localStorage.getItem(EXEC_TARGET_KEY);
-    const savedDistro = window.localStorage.getItem(EXEC_DISTRO_KEY);
-    if (savedTarget === "wsl" && window.lumiDesktop) {
-      void daemonApi
-        .switchHost("wsl", savedDistro)
-        .then((st) => {
-          setHostStatus(st);
-          setExecutionTarget(st.activeTarget);
-          setWslDistro(st.activeDistro);
-        })
-        .catch(async () => {
-          const fallback = await daemonApi.switchHost("local").catch(() => null);
-          if (fallback) {
-            setHostStatus(fallback);
-            setExecutionTarget(fallback.activeTarget);
-          }
-        })
-        .finally(() => void refreshBootstrap());
-    } else {
-      void refreshBootstrap();
-    }
-  }, [refreshBootstrap]);
+    void connectPreferredHostAndBootstrap();
+  }, [connectPreferredHostAndBootstrap]);
 
   const handleSelectExecutionTarget = async (target: ExecutionTarget, distro?: string | null) => {
     if (switchingHost) return;
@@ -588,31 +911,41 @@ export function App() {
     }
   };
 
-  const refreshWorkspaceContext = useCallback(async (wsId: string) => {
-    const [sesRes, mediaRes] = await Promise.all([
-      daemonApi.listSessions(wsId),
-      daemonApi.listWorkspaceMedia(wsId),
-    ]);
-    setSessionsByWs((prev) => ({ ...prev, [wsId]: sesRes.sessions }));
-    setMediaItems(mediaRes.items);
-    return sesRes.sessions;
-  }, []);
+  const refreshWorkspaceContext = useCallback(
+    async (wsId: string, forceMediaRefresh = false) => {
+      const [sesRes, mediaRes] = await Promise.all([
+        daemonApi.listSessions(wsId),
+        daemonApi.listWorkspaceMedia(wsId, forceMediaRefresh),
+      ]);
+      setSessionsByWs((prev) => ({ ...prev, [wsId]: sesRes.sessions }));
+      setMediaItems(mediaRes.items);
+      void refreshLocalApprovals(wsId);
+      return sesRes.sessions;
+    },
+    [refreshLocalApprovals],
+  );
 
   useEffect(() => {
     if (!selectedWsId) return;
-    const ws = workspaces.find((w) => w.id === selectedWsId);
+    const ws = workspacesRef.current.find((w) => w.id === selectedWsId);
     if (ws) {
-      setActiveEngine(ws.defaultEngine);
       setActiveProvider(ws.defaultModel.provider);
-      setActiveModelId(ws.defaultModel.modelId);
+      setActiveModelId(
+        defaultRuntimeRef.current.engineKind === "pi" && defaultRuntimeRef.current.modelId
+          ? defaultRuntimeRef.current.modelId
+          : ws.defaultModel.modelId,
+      );
     }
     void refreshWorkspaceContext(selectedWsId).then((list) => {
       setSelectedSessionId((prev) => {
-        if (prev && list.some((s) => s.id === prev)) return prev;
-        return list[0]?.id ?? null;
+        const targetSes = (prev ? list.find((s) => s.id === prev) : null) ?? list[0] ?? null;
+        const resolvedEngine =
+          targetSes?.engineKind ?? ws?.defaultEngine ?? defaultRuntimeRef.current.engineKind;
+        if (resolvedEngine) setActiveEngine(resolvedEngine);
+        return targetSes?.id ?? null;
       });
     });
-  }, [selectedWsId, workspaces, refreshWorkspaceContext]);
+  }, [selectedWsId, refreshWorkspaceContext]);
 
   useEffect(() => {
     if (!selectedSessionId) {
@@ -625,21 +958,63 @@ export function App() {
     });
   }, [selectedSessionId]);
 
-  // 切换会话或运行时后，拉取该运行时真实的模型列表、effort 档位与上下文占用
+  // 切换会话或运行时后，拉取该运行时真实的模型列表、effort 档位与上下文占用（后端已走持久化目录缓存秒回）
   useEffect(() => {
     if (!selectedSessionId) {
       setRuntimeState(null);
       return;
     }
+    if (skipNextRuntimeFetchRef.current) {
+      skipNextRuntimeFetchRef.current = false;
+      return;
+    }
     let cancelled = false;
+    const cachedCatalog = runtimeCatalogsRef.current[activeEngine];
+    if (cachedCatalog && cachedCatalog.models.length > 0) {
+      setRuntimeState((prev) => (prev?.engineKind === activeEngine ? prev : cachedCatalog));
+    }
     setLoadingRuntimeState(true);
     void daemonApi
       .getSessionRuntimeState(selectedSessionId, activeEngine)
       .then((st) => {
-        if (!cancelled) setRuntimeState(st);
+        if (cancelled) return;
+        setRuntimeState(st);
+        if (st.models.length > 0) {
+          setRuntimeCatalogs((prev) => ({ ...prev, [st.engineKind]: st }));
+        }
+        // 重启后后端内存态清空，若当前外部运行时停在 default，则自动恢复用户上次或默认配置的模型/深度
+        if (activeEngine !== "pi" && (!st.currentModel || st.currentModel === "default")) {
+          const savedPref = readSavedRuntimePreference().models?.[activeEngine];
+          const defRt = defaultRuntimeRef.current;
+          const wantedModel =
+            savedPref?.model && savedPref.model !== "default"
+              ? savedPref.model
+              : defRt.engineKind === activeEngine && defRt.modelId && defRt.modelId !== "default"
+                ? defRt.modelId
+                : undefined;
+          const wantedEffort = savedPref?.effort;
+          const modelValid =
+            wantedModel &&
+            (st.models.length === 0 || st.models.some((m) => m.value === wantedModel));
+          const effortValid =
+            wantedEffort &&
+            (st.efforts.length === 0 || st.efforts.some((e) => e.value === wantedEffort));
+          if (modelValid || effortValid) {
+            void daemonApi
+              .updateSessionRuntimeState(selectedSessionId, {
+                engineKind: activeEngine,
+                ...(modelValid ? { model: wantedModel } : {}),
+                ...(effortValid ? { effort: wantedEffort } : {}),
+              })
+              .then((updated) => {
+                if (!cancelled) setRuntimeState(updated);
+              })
+              .catch(() => {});
+          }
+        }
       })
       .catch(() => {
-        if (!cancelled) setRuntimeState(null);
+        if (!cancelled && !cachedCatalog) setRuntimeState(null);
       })
       .finally(() => {
         if (!cancelled) setLoadingRuntimeState(false);
@@ -659,15 +1034,70 @@ export function App() {
       setRuntimeState((prev) => (prev ? { ...prev, currentModel: patch.model ?? null } : prev));
       return;
     }
+    // 乐观更新，界面 0ms 响应
+    writeSavedRuntimePreference({
+      engineKind: targetEngine,
+      modelForEngine: {
+        engineKind: targetEngine,
+        ...(patch.model !== undefined ? { model: patch.model } : {}),
+        ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+      },
+    });
+    setRuntimeState((prev) => {
+      const base = prev?.engineKind === targetEngine ? prev : runtimeCatalogs[targetEngine];
+      if (!base) return prev;
+      return {
+        ...base,
+        ...(patch.model !== undefined ? { currentModel: patch.model } : {}),
+        ...(patch.effort !== undefined ? { currentEffort: patch.effort } : {}),
+      };
+    });
     try {
       const updated = await daemonApi.updateSessionRuntimeState(selectedSessionId, {
         engineKind: targetEngine,
         ...patch,
       });
       setRuntimeState(updated);
+      if (updated.models.length > 0) {
+        setRuntimeCatalogs((prev) => ({ ...prev, [updated.engineKind]: updated }));
+      }
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : "切换模型配置失败");
     }
+  };
+
+  const handleSelectEngineAndModel = async (targetEngine: EngineKind, modelValue: string) => {
+    writeSavedRuntimePreference({
+      engineKind: targetEngine,
+      modelForEngine: { engineKind: targetEngine, model: modelValue },
+    });
+    if (targetEngine !== activeEngine) {
+      skipNextRuntimeFetchRef.current = true;
+      setActiveEngine(targetEngine);
+    }
+    if (targetEngine === "pi") {
+      setActiveModelId(modelValue);
+      const base = runtimeCatalogs.pi;
+      setRuntimeState(
+        base
+          ? { ...base, currentModel: modelValue }
+          : {
+              engineKind: "pi",
+              supportsSteer: true,
+              currentModel: modelValue,
+              models: [],
+              currentEffort: null,
+              efforts: [],
+              contextUsedTokens: 0,
+              contextWindowTokens: 160_000,
+              contextPercent: 0,
+            },
+      );
+      return;
+    }
+    await handleUpdateRuntimeOption(targetEngine, {
+      ...(modelValue !== "default" ? { model: modelValue } : {}),
+    });
   };
 
   useEffect(() => {
@@ -679,16 +1109,146 @@ export function App() {
     }
   }, [settingsProvider, providers]);
 
+  const availableEngines = useMemo<Partial<Record<EngineKind, boolean>>>(() => {
+    const map: Partial<Record<EngineKind, boolean>> = { pi: true };
+    for (const cli of health?.cliEngines ?? []) {
+      map[cli.kind] = cli.available;
+    }
+    return map;
+  }, [health]);
+
+  const handleChangeDefaultRuntime = useCallback(
+    async (next: DefaultRuntimeConfig) => {
+      try {
+        const saved = await daemonApi.setDefaultRuntime(next);
+        setDefaultRuntime(saved);
+        setWorkspaces((prev) =>
+          prev.map((w) => ({
+            ...w,
+            defaultEngine: saved.engineKind,
+            ...(saved.engineKind === "pi" && saved.modelId
+              ? { defaultModel: { ...w.defaultModel, modelId: saved.modelId } }
+              : {}),
+          })),
+        );
+        setActiveEngine(saved.engineKind);
+        writeSavedRuntimePreference({
+          engineKind: saved.engineKind,
+          ...(saved.modelId
+            ? { modelForEngine: { engineKind: saved.engineKind, model: saved.modelId } }
+            : {}),
+        });
+        if (saved.engineKind === "pi" && saved.modelId) {
+          setActiveModelId(saved.modelId);
+        }
+        showToast("已更新默认运行时");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "保存默认运行时失败");
+      }
+    },
+    [showToast],
+  );
+
   const selectSession = (wsId: string, sessionId: string) => {
     setSelectedWsId(wsId);
     setSelectedSessionId(sessionId);
+    const target = (sessionsByWs[wsId] ?? []).find((s) => s.id === sessionId);
+    if (target?.engineKind) {
+      setActiveEngine(target.engineKind);
+    }
+    setSessionUnreadStatus((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
   };
+
+  const handleRenameSession = async (sessionId: string, title: string) => {
+    try {
+      const { session } = await daemonApi.updateSession(sessionId, { title });
+      setSessionsByWs((prev) => {
+        const list = prev[session.workspaceId] ?? [];
+        return {
+          ...prev,
+          [session.workspaceId]: list.map((s) => (s.id === session.id ? session : s)),
+        };
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "重命名失败");
+    }
+  };
+
+  const handleTogglePinSession = async (sessionId: string, pinned: boolean) => {
+    try {
+      const { session } = await daemonApi.updateSession(sessionId, { pinned });
+      const res = await daemonApi.listSessions(session.workspaceId);
+      setSessionsByWs((prev) => ({ ...prev, [session.workspaceId]: res.sessions }));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "置顶操作失败");
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    try {
+      await daemonApi.deleteSession(sessionId);
+      if (selectedWsId) {
+        const res = await daemonApi.listSessions(selectedWsId);
+        setSessionsByWs((prev) => ({ ...prev, [selectedWsId]: res.sessions }));
+        if (selectedSessionId === sessionId) {
+          setSelectedSessionId(res.sessions[0]?.id ?? null);
+        }
+      }
+      setSessionUnreadStatus((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "删除对话失败");
+    }
+  };
+
+  const handleSignOutAll = useCallback(async () => {
+    unsubRef.current?.();
+    unsubRef.current = null;
+    resetChatEphemeralState();
+    setActiveRunId(null);
+    setActiveRunSessionId(null);
+    setActiveRunEngine(null);
+    setExtraCloudWorkspaces([]);
+    setSelectedCloudWsId(null);
+    window.localStorage.removeItem(CLOUD_WS_KEY);
+    setCloudQuota(null);
+    setCloudCustomSkills([]);
+    setMessages([]);
+    setLocalApprovals([]);
+    setSessionUnreadStatus({});
+    clearSlashSkillsCache();
+    await daemonApi.signOutLumiAccount();
+    await refreshBootstrap();
+  }, [resetChatEphemeralState, refreshBootstrap]);
 
   const handleCreateSession = async (wsId: string) => {
     const currentList = sessionsByWs[wsId] ?? [];
-    const res = await daemonApi.createSession(wsId, `对话 ${currentList.length + 1}`, activeEngine);
+    const targetEngine = defaultRuntime.engineKind;
+    const res = await daemonApi.createSession(wsId, `对话 ${currentList.length + 1}`, targetEngine);
     setSessionsByWs((prev) => ({ ...prev, [wsId]: [res.session, ...(prev[wsId] ?? [])] }));
-    selectSession(wsId, res.session.id);
+    setSelectedWsId(wsId);
+    setSelectedSessionId(res.session.id);
+    setActiveEngine(targetEngine);
+    if (targetEngine === "pi" && defaultRuntime.modelId) {
+      setActiveModelId(defaultRuntime.modelId);
+    } else if (targetEngine !== "pi" && defaultRuntime.modelId) {
+      void daemonApi
+        .updateSessionRuntimeState(res.session.id, {
+          engineKind: targetEngine,
+          model: defaultRuntime.modelId,
+        })
+        .then((st) => setRuntimeState(st))
+        .catch(() => {});
+    }
     setActiveView("chat");
   };
 
@@ -730,19 +1290,52 @@ export function App() {
   };
 
   const canSteerActiveRun = Boolean(
-    activeRunId && (activeRunEngine === "pi" || activeRunEngine === "acp-codex"),
+    activeRunId &&
+      !activeRunId.startsWith("pending_") &&
+      (activeRunEngine === "pi" || activeRunEngine === "acp-codex"),
   );
+  const pendingCancelRef = useRef(false);
+
+  const handleCancelActiveRun = useCallback(() => {
+    if (!activeRunId) return;
+    if (activeRunId.startsWith("pending_")) {
+      pendingCancelRef.current = true;
+      return;
+    }
+    void daemonApi.cancelRun(activeRunId);
+  }, [activeRunId]);
 
   const startTurnImmediately = async (text: string) => {
     if (!selectedSessionId) return;
     const targetSessionId = selectedSessionId;
+    const turnEngine = activeEngine;
+    const now = Date.now();
+    const optimisticRunId = `pending_${now}`;
+    const optimisticMsgId = -now;
+
+    lastUserPromptRef.current[targetSessionId] = text;
+    pendingCancelRef.current = false;
     setStreamingText("");
     setStreamingThinking("");
     setToolTraces([]);
     setActionNotice(null);
 
+    // 乐观更新：按下发送 0ms 立即展示用户气泡与运行态，不再等待 HTTP 往返和整表拉取
+    const optimisticUserMessage: MessageItem = {
+      id: optimisticMsgId,
+      sessionId: targetSessionId,
+      runId: optimisticRunId,
+      role: "user",
+      contentText: text,
+      createdAt: now,
+    };
+    setMessages((prev) => [...prev, optimisticUserMessage]);
+    setActiveRunId(optimisticRunId);
+    setActiveRunStartedAtMs(now);
+    setActiveRunSessionId(targetSessionId);
+    setActiveRunEngine(turnEngine);
+
     try {
-      const turnEngine = activeEngine;
       const { runId } = await daemonApi.startTurn(targetSessionId, {
         prompt: text,
         engineKind: turnEngine,
@@ -751,21 +1344,51 @@ export function App() {
         wslDistro: executionTarget === "wsl" ? (wslDistro ?? undefined) : undefined,
       });
       setActiveRunId(runId);
-      setActiveRunStartedAtMs(Date.now());
-      setActiveRunSessionId(targetSessionId);
-      setActiveRunEngine(turnEngine);
+      setMessages((prev) => prev.map((m) => (m.id === optimisticMsgId ? { ...m, runId } : m)));
 
-      // 先建 SSE 订阅再刷新消息列表，消除短回合/秒失败时的事件竞态
+      if (pendingCancelRef.current) {
+        pendingCancelRef.current = false;
+        void daemonApi.cancelRun(runId);
+      }
+
+      // 建立 SSE 订阅（用户消息已在乐观更新中展示，无需再发一次多余的 GET /messages）
       unsubRef.current?.();
       let settled = false;
-      unsubRef.current = await daemonApi.subscribeRunEvents(
+      let pendingTextDelta = "";
+      let pendingThinkingDelta = "";
+      let flushRafId: number | null = null;
+      const flushStreamingDeltas = () => {
+        if (flushRafId !== null) {
+          window.cancelAnimationFrame(flushRafId);
+          flushRafId = null;
+        }
+        if (pendingTextDelta) {
+          const chunk = pendingTextDelta;
+          pendingTextDelta = "";
+          setStreamingText((prev) => prev + chunk);
+        }
+        if (pendingThinkingDelta) {
+          const chunk = pendingThinkingDelta;
+          pendingThinkingDelta = "";
+          setStreamingThinking((prev) => prev + chunk);
+        }
+      };
+      const scheduleDeltaFlush = () => {
+        if (flushRafId !== null) return;
+        flushRafId = window.requestAnimationFrame(flushStreamingDeltas);
+      };
+
+      const rawUnsub = await daemonApi.subscribeRunEvents(
         runId,
         (ev: LumiRunEvent) => {
           if (ev.type === "text_delta") {
-            setStreamingText((prev) => prev + ev.delta);
+            pendingTextDelta += ev.delta;
+            scheduleDeltaFlush();
           } else if (ev.type === "thinking_delta") {
-            setStreamingThinking((prev) => prev + ev.delta);
+            pendingThinkingDelta += ev.delta;
+            scheduleDeltaFlush();
           } else if (ev.type === "tool_start") {
+            flushStreamingDeltas();
             setToolTraces((prev) => [
               ...prev,
               { id: ev.toolCallId, name: ev.toolName, status: "running" },
@@ -809,6 +1432,12 @@ export function App() {
             });
           } else if (ev.type === "run_done") {
             settled = true;
+            if (flushRafId !== null) {
+              window.cancelAnimationFrame(flushRafId);
+              flushRafId = null;
+            }
+            pendingTextDelta = "";
+            pendingThinkingDelta = "";
             setActiveRunId(null);
             setActiveRunSessionId(null);
             setActiveRunEngine(null);
@@ -816,12 +1445,23 @@ export function App() {
             setStreamingThinking("");
             setToolTraces([]);
             if (ev.error) setActionNotice(ev.error);
-            void daemonApi.listMessages(targetSessionId).then((r) => setMessages(r.messages));
+            if (
+              targetSessionId !== selectedSessionIdRef.current ||
+              activeViewRef.current !== "chat"
+            ) {
+              setSessionUnreadStatus((prev) => ({
+                ...prev,
+                [targetSessionId]: ev.status === "failed" ? "failed" : "completed",
+              }));
+            }
+            if (targetSessionId === selectedSessionIdRef.current) {
+              void daemonApi.listMessages(targetSessionId).then((r) => setMessages(r.messages));
+            }
             if (selectedWsId) {
               void refreshWorkspaceContext(selectedWsId);
             }
-            // 若有排队消息且不是被用户取消的，自动发下一条（对齐 Orca 队列行为）
-            if (ev.status !== "cancelled" && queuedPromptsRef.current.length > 0) {
+            // 仅当本轮正常完成且未停在签核态时自动发下一条排队消息；失败/取消/待签核保留队列待用户确认
+            if (ev.status === "completed" && queuedPromptsRef.current.length > 0) {
               const [nextItem, ...rest] = queuedPromptsRef.current;
               queuedPromptsRef.current = rest;
               setQueuedPrompts(rest);
@@ -835,6 +1475,10 @@ export function App() {
         },
         () => {
           if (settled) return;
+          if (flushRafId !== null) {
+            window.cancelAnimationFrame(flushRafId);
+            flushRafId = null;
+          }
           setActiveRunId(null);
           setActiveRunSessionId(null);
           setActiveRunEngine(null);
@@ -842,15 +1486,212 @@ export function App() {
           void daemonApi.listMessages(targetSessionId).then((r) => setMessages(r.messages));
         },
       );
-
-      void daemonApi.listMessages(targetSessionId).then((r) => setMessages(r.messages));
+      unsubRef.current = () => {
+        if (flushRafId !== null) {
+          window.cancelAnimationFrame(flushRafId);
+          flushRafId = null;
+        }
+        rawUnsub();
+      };
     } catch (err) {
+      pendingCancelRef.current = false;
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticMsgId));
       setActiveRunId(null);
       setActiveRunSessionId(null);
       setActiveRunEngine(null);
+      setInputText((prev) => (prev.trim() ? prev : text));
       setActionNotice((err as Error).message);
     }
   };
+
+  const toMentionFromAttachment = useCallback((att: LocalAttachmentItem): MentionOption => {
+    if (att.isDirectory || att.kind === "directory") {
+      return {
+        id: `dir:${att.path}`,
+        kind: "directory",
+        label: att.name,
+        sublabel: att.relativePath,
+        insertion: `@${att.relativePath}`,
+      };
+    }
+    if (att.kind === "image" || att.kind === "video") {
+      const mediaItem: LocalMediaItem = {
+        path: att.path,
+        relativePath: att.relativePath,
+        name: att.name,
+        kind: att.kind,
+        sizeBytes: att.sizeBytes,
+        modifiedAt: Date.now(),
+      };
+      return {
+        id: `media:${att.path}`,
+        kind: "media",
+        label: att.name,
+        sublabel: att.relativePath,
+        mediaKind: att.kind,
+        mediaItem,
+        sizeBytes: att.sizeBytes,
+        insertion: `@${att.relativePath}`,
+      };
+    }
+    return {
+      id: `file:${att.path}`,
+      kind: "file",
+      label: att.name,
+      sublabel: att.relativePath,
+      sizeBytes: att.sizeBytes,
+      insertion: `@${att.relativePath}`,
+    };
+  }, []);
+
+  const appendAttachments = useCallback(
+    (items: LocalAttachmentItem[]) => {
+      if (items.length === 0) return;
+      const mapped = items.map(toMentionFromAttachment);
+      setAttachedMentions((prev) => {
+        const next = [...prev];
+        for (const m of mapped) {
+          if (!next.some((x) => x.id === m.id)) next.push(m);
+        }
+        return next;
+      });
+    },
+    [toMentionFromAttachment],
+  );
+
+  const handleAttachLocalPaths = useCallback(
+    async (paths: string[]) => {
+      if (!selectedWorkspace || paths.length === 0) return;
+      setAttachingFiles(true);
+      try {
+        const res = await daemonApi.attachLocalPaths(selectedWorkspace.id, paths);
+        setWorkspaces((prev) => prev.map((w) => (w.id === res.workspace.id ? res.workspace : w)));
+        appendAttachments(res.attachments);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "附加本地路径失败");
+      } finally {
+        setAttachingFiles(false);
+      }
+    },
+    [appendAttachments, selectedWorkspace, showToast],
+  );
+
+  const handleAttachRawFiles = useCallback(
+    async (files: File[]) => {
+      if (!selectedWorkspace || files.length === 0) return;
+      setAttachingFiles(true);
+      try {
+        const diskPaths: string[] = [];
+        const memoryFiles: File[] = [];
+        for (const f of files) {
+          const nativePath =
+            window.lumiDesktop?.getPathForFile(f) || ((f as File & { path?: string }).path ?? "");
+          if (nativePath) {
+            diskPaths.push(nativePath);
+          } else {
+            memoryFiles.push(f);
+          }
+        }
+
+        if (diskPaths.length > 0) {
+          const res = await daemonApi.attachLocalPaths(selectedWorkspace.id, diskPaths);
+          setWorkspaces((prev) => prev.map((w) => (w.id === res.workspace.id ? res.workspace : w)));
+          appendAttachments(res.attachments);
+        }
+
+        for (const mf of memoryFiles) {
+          const res = await daemonApi.uploadAttachment(selectedWorkspace.id, mf);
+          appendAttachments([res.attachment]);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "附加文件失败");
+      } finally {
+        setAttachingFiles(false);
+      }
+    },
+    [appendAttachments, selectedWorkspace, showToast],
+  );
+
+  const handleComposerPaste = useCallback(
+    (e: ClipboardEvent<HTMLTextAreaElement>) => {
+      const dt = e.clipboardData;
+      if (!dt) return;
+      const files: File[] = [];
+      if (dt.files && dt.files.length > 0) {
+        for (const f of Array.from(dt.files)) files.push(f);
+      } else if (dt.items) {
+        for (const item of Array.from(dt.items)) {
+          if (item.kind === "file") {
+            const f = item.getAsFile();
+            if (f) files.push(f);
+          }
+        }
+      }
+      if (files.length === 0) return;
+      if (!dt.getData("text/plain")) {
+        e.preventDefault();
+      }
+      void handleAttachRawFiles(files);
+    },
+    [handleAttachRawFiles],
+  );
+
+  const handlePickFiles = useCallback(async () => {
+    setAttachMenuOpen(false);
+    if (!selectedWorkspace) return;
+    if (window.lumiDesktop?.pickFiles) {
+      const paths = await window.lumiDesktop.pickFiles();
+      if (paths.length > 0) await handleAttachLocalPaths(paths);
+      return;
+    }
+    filePickerFallbackRef.current?.click();
+  }, [handleAttachLocalPaths, selectedWorkspace]);
+
+  const handlePickDirectories = useCallback(async () => {
+    setAttachMenuOpen(false);
+    if (!selectedWorkspace) return;
+    if (window.lumiDesktop?.pickDirectories) {
+      const paths = await window.lumiDesktop.pickDirectories();
+      if (paths.length > 0) await handleAttachLocalPaths(paths);
+    } else if (window.lumiDesktop?.pickDirectory) {
+      const dir = await window.lumiDesktop.pickDirectory();
+      if (dir) await handleAttachLocalPaths([dir]);
+    }
+  }, [handleAttachLocalPaths, selectedWorkspace]);
+
+  const handleComposerDragEnter = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  }, []);
+
+  const handleComposerDragOver = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  }, []);
+
+  const handleComposerDragLeave = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDraggingFiles(false);
+  }, []);
+
+  const handleComposerDrop = useCallback(
+    (e: DragEvent<HTMLDivElement>) => {
+      if (!e.dataTransfer?.types?.includes("Files")) return;
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDraggingFiles(false);
+      const files = Array.from(e.dataTransfer.files ?? []);
+      if (files.length > 0) {
+        void handleAttachRawFiles(files);
+      }
+    },
+    [handleAttachRawFiles],
+  );
 
   const attachMentionItem = (item: MentionOption) => {
     setAttachedMentions((prev) => (prev.some((x) => x.id === item.id) ? prev : [...prev, item]));
@@ -869,10 +1710,18 @@ export function App() {
 
     const mentionLines: string[] = [];
     const mediaMentions = mentionsToSend.filter((m) => m.kind === "media");
+    const fileMentions = mentionsToSend.filter((m) => m.kind === "file");
+    const dirMentions = mentionsToSend.filter((m) => m.kind === "directory");
     const accountMentions = mentionsToSend.filter((m) => m.kind === "account");
     const docMentions = mentionsToSend.filter((m) => m.kind === "doc");
     if (mediaMentions.length > 0) {
       mentionLines.push(`引用素材：${mediaMentions.map((m) => m.sublabel).join("、")}`);
+    }
+    if (fileMentions.length > 0) {
+      mentionLines.push(`引用文件：${fileMentions.map((m) => m.sublabel).join("、")}`);
+    }
+    if (dirMentions.length > 0) {
+      mentionLines.push(`引用目录：${dirMentions.map((m) => m.sublabel).join("、")}`);
     }
     if (accountMentions.length > 0) {
       mentionLines.push(
@@ -890,17 +1739,38 @@ export function App() {
         : rawBody;
 
     if (activeRunId) {
-      if (!overrideText) {
-        setInputText("");
-        setAttachedMentions([]);
-      }
-      if (canSteerActiveRun) {
+      if (canSteerActiveRun && selectedSessionId) {
+        if (!overrideText) {
+          setInputText("");
+          setAttachedMentions([]);
+        }
+        const steerMsgId = -Date.now();
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: steerMsgId,
+            sessionId: selectedSessionId,
+            runId: activeRunId,
+            role: "user",
+            contentText: text,
+            createdAt: Date.now(),
+          },
+        ]);
         try {
           await daemonApi.steerRun(activeRunId, text);
         } catch (err) {
+          setMessages((prev) => prev.filter((m) => m.id !== steerMsgId));
           setActionNotice((err as Error).message);
         }
       } else {
+        if (queuedPromptsRef.current.length >= MAX_QUEUED_PROMPTS) {
+          showToast(`最多排队 ${MAX_QUEUED_PROMPTS} 条消息`);
+          return;
+        }
+        if (!overrideText) {
+          setInputText("");
+          setAttachedMentions([]);
+        }
         const next = [
           ...queuedPromptsRef.current,
           { id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, text },
@@ -953,23 +1823,170 @@ export function App() {
   const activeSession = selectedSessionId ? (allSessionsMap.get(selectedSessionId) ?? null) : null;
   const skillPopupOpen = (slashQuery !== null || showSkillPalette) && filteredSkills.length > 0;
 
-  const localFileUrl = (item: LocalMediaItem) => {
-    if (!selectedWorkspace) return "";
-    return `${daemonBase}/api/workspaces/${encodeURIComponent(selectedWorkspace.id)}/media/file?path=${encodeURIComponent(item.path)}`;
+  const localFileUrlByPath = useCallback(
+    (rawPath: string) => {
+      if (!selectedWorkspace || !rawPath) return "";
+      return `${daemonBase}/api/workspaces/${encodeURIComponent(selectedWorkspace.id)}/media/file?path=${encodeURIComponent(rawPath)}`;
+    },
+    [daemonBase, selectedWorkspace],
+  );
+
+  const localFileUrl = useCallback(
+    (item: LocalMediaItem) => localFileUrlByPath(item.path),
+    [localFileUrlByPath],
+  );
+
+  const indexedVisualMedia = useMemo(
+    () =>
+      mediaItems
+        .filter((m) => m.kind === "video" || m.kind === "image")
+        .map((item) => ({
+          item,
+          nameLower: item.name.toLowerCase(),
+          relLower: item.relativePath.toLowerCase(),
+        })),
+    [mediaItems],
+  );
+
+  // 从助手回复中匹配提到的本地产物文件（预建小写索引 + 稳定引用，避免输入时重算与整树重渲染）
+  const matchMentionedMedia = useCallback(
+    (text: string): LocalMediaItem[] => {
+      if (!text || indexedVisualMedia.length === 0) return [];
+      const lower = text.toLowerCase();
+      const matched: LocalMediaItem[] = [];
+      for (const entry of indexedVisualMedia) {
+        if (lower.includes(entry.nameLower) || lower.includes(entry.relLower)) {
+          matched.push(entry.item);
+          if (matched.length >= 12) break;
+        }
+      }
+      return matched;
+    },
+    [indexedVisualMedia],
+  );
+
+  const handlePreviewMedia = useCallback((item: LocalMediaItem) => {
+    setInlinePreviewItem(item);
+  }, []);
+
+  const handleSelectStarterPrompt = useCallback((prompt: string) => {
+    setInputText(prompt);
+  }, []);
+
+  const handleApprovalActionStable = useCallback(
+    (apr: ApprovalItem, action: "sign" | "reject" | "retry") => {
+      void handleLocalApprovalAction(apr, action);
+    },
+    [handleLocalApprovalAction],
+  );
+
+  const handleCollapseRightPane = useCallback(() => {
+    setRightOpen(false);
+  }, []);
+
+  const handleRefreshMediaManual = useCallback(() => {
+    if (selectedWsIdRef.current) {
+      void refreshWorkspaceContext(selectedWsIdRef.current, true);
+    }
+  }, [refreshWorkspaceContext]);
+
+  const handlePickMediaIntoPrompt = useCallback((item: LocalMediaItem) => {
+    const opt: MentionOption = {
+      id: `media:${item.path}`,
+      kind: "media",
+      label: item.name,
+      sublabel: item.relativePath,
+      insertion: `@${item.relativePath}`,
+      mediaKind: item.kind,
+      mediaItem: item,
+    };
+    setActiveView("chat");
+    setAttachedMentions((prev) => (prev.some((x) => x.id === opt.id) ? prev : [...prev, opt]));
+    requestAnimationFrame(() => composerRef.current?.focus());
+  }, []);
+
+  const sidebarHandlersRef = useRef({
+    selectSession,
+    handleCreateSession,
+    handleRenameSession,
+    handleTogglePinSession,
+    handleDeleteSession,
+    handleSignOutAll,
+    handleCheckForUpdates,
+    handleInstallUpdate,
+    selectedCloudWsId,
+  });
+  sidebarHandlersRef.current = {
+    selectSession,
+    handleCreateSession,
+    handleRenameSession,
+    handleTogglePinSession,
+    handleDeleteSession,
+    handleSignOutAll,
+    handleCheckForUpdates,
+    handleInstallUpdate,
+    selectedCloudWsId,
   };
 
-  // 从助手回复中匹配提到的本地产物文件，按截图样式以 3 列卡片直接渲染在回答下方
-  const matchMentionedMedia = (text: string): LocalMediaItem[] => {
-    if (!text || mediaItems.length === 0) return [];
-    const lower = text.toLowerCase();
-    return mediaItems
-      .filter(
-        (m) =>
-          (m.kind === "video" || m.kind === "image") &&
-          (lower.includes(m.name.toLowerCase()) || lower.includes(m.relativePath.toLowerCase())),
-      )
-      .slice(0, 12);
-  };
+  const handleToggleLeftSidebar = useCallback(() => setLeftOpen(false), []);
+  const handleNewCloudWorkspace = useCallback(() => {
+    setOnboardingTargetWsId(null);
+    setActiveView("onboarding");
+  }, []);
+  const handleOpenWorkspaceOnboarding = useCallback(() => {
+    setOnboardingTargetWsId(sidebarHandlersRef.current.selectedCloudWsId);
+    setActiveView("onboarding");
+  }, []);
+  const handleOpenWorkspaceSettings = useCallback(() => {
+    setSettingsInitialTab("general");
+    setActiveView("settings");
+  }, []);
+  const handleSidebarSelectSession = useCallback(
+    (wsId: string, sid: string) => sidebarHandlersRef.current.selectSession(wsId, sid),
+    [],
+  );
+  const handleSidebarCreateSession = useCallback(
+    (wsId: string) => void sidebarHandlersRef.current.handleCreateSession(wsId),
+    [],
+  );
+  const handleSidebarRenameSession = useCallback(
+    (sid: string, title: string) => sidebarHandlersRef.current.handleRenameSession(sid, title),
+    [],
+  );
+  const handleSidebarTogglePinSession = useCallback(
+    (sid: string, pinned: boolean) =>
+      sidebarHandlersRef.current.handleTogglePinSession(sid, pinned),
+    [],
+  );
+  const handleSidebarDeleteSession = useCallback(
+    (sid: string) => sidebarHandlersRef.current.handleDeleteSession(sid),
+    [],
+  );
+  const handleOpenLogin = useCallback(() => {
+    setOnboardingStep(1);
+    setShowOnboarding(true);
+  }, []);
+  const handleOpenRuntimeWizard = useCallback(() => {
+    setOnboardingStep(3);
+    setShowOnboarding(true);
+  }, []);
+  const handleOpenLocalSettings = useCallback(() => setShowSettingsModal(true), []);
+  const handleSidebarSignOut = useCallback(() => {
+    void sidebarHandlersRef.current.handleSignOutAll();
+  }, []);
+  const handleSidebarCheckUpdates = useCallback(() => {
+    void sidebarHandlersRef.current.handleCheckForUpdates();
+  }, []);
+  const handleSidebarInstallUpdate = useCallback(() => {
+    void sidebarHandlersRef.current.handleInstallUpdate();
+  }, []);
+  const handleOpenReleaseUrl = useCallback((url: string) => {
+    void window.lumiDesktop?.openExternal(url);
+  }, []);
+
+  const activeSessionsList = selectedWsId
+    ? (sessionsByWs[selectedWsId] ?? EMPTY_SESSIONS)
+    : EMPTY_SESSIONS;
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -980,7 +1997,7 @@ export function App() {
             isMac={isMac}
             activeView={activeView}
             onChangeView={setActiveView}
-            onToggleSidebar={() => setLeftOpen(false)}
+            onToggleSidebar={handleToggleLeftSidebar}
             cloudWorkspaces={cloudWorkspaces}
             selectedCloudWsId={selectedCloudWsId}
             cloudSignedIn={Boolean(lumiAccount?.signedIn)}
@@ -989,41 +2006,28 @@ export function App() {
             theme={theme}
             onChangeTheme={setTheme}
             onSelectCloudWorkspace={handleSelectCloudWs}
-            onNewCloudWorkspace={() => {
-              setOnboardingTargetWsId(null);
-              setActiveView("onboarding");
-            }}
-            onOpenWorkspaceOnboarding={() => {
-              setOnboardingTargetWsId(selectedCloudWsId);
-              setActiveView("onboarding");
-            }}
-            onOpenWorkspaceSettings={() => {
-              setSettingsInitialTab("general");
-              setActiveView("settings");
-            }}
+            onNewCloudWorkspace={handleNewCloudWorkspace}
+            onOpenWorkspaceOnboarding={handleOpenWorkspaceOnboarding}
+            onOpenWorkspaceSettings={handleOpenWorkspaceSettings}
             activeWorkspaceId={selectedWsId}
-            sessions={selectedWsId ? (sessionsByWs[selectedWsId] ?? []) : []}
+            sessions={activeSessionsList}
             selectedSessionId={selectedSessionId}
             activeRunSessionId={activeRunSessionId}
+            sessionUnreadStatus={sessionUnreadStatus}
             accountEmail={lumiAccount?.user?.email ?? null}
-            onSelectSession={selectSession}
-            onCreateSession={(wsId) => void handleCreateSession(wsId)}
-            onOpenLogin={() => {
-              setOnboardingStep(1);
-              setShowOnboarding(true);
-            }}
-            onOpenRuntimeWizard={() => {
-              setOnboardingStep(3);
-              setShowOnboarding(true);
-            }}
-            onOpenLocalSettings={() => setShowSettingsModal(true)}
-            onSignOut={() => {
-              void daemonApi.signOutLumiAccount().then(() => refreshBootstrap());
-            }}
+            onSelectSession={handleSidebarSelectSession}
+            onCreateSession={handleSidebarCreateSession}
+            onRenameSession={handleSidebarRenameSession}
+            onTogglePinSession={handleSidebarTogglePinSession}
+            onDeleteSession={handleSidebarDeleteSession}
+            onOpenLogin={handleOpenLogin}
+            onOpenRuntimeWizard={handleOpenRuntimeWizard}
+            onOpenLocalSettings={handleOpenLocalSettings}
+            onSignOut={handleSidebarSignOut}
             updateStatus={updateStatus}
-            onCheckForUpdates={() => void handleCheckForUpdates()}
-            onInstallUpdate={() => void handleInstallUpdate()}
-            onOpenUpdateReleaseUrl={(url) => void window.lumiDesktop?.openExternal(url)}
+            onCheckForUpdates={handleSidebarCheckUpdates}
+            onInstallUpdate={handleSidebarInstallUpdate}
+            onOpenUpdateReleaseUrl={handleOpenReleaseUrl}
           />
         )}
 
@@ -1034,7 +2038,7 @@ export function App() {
               <span>{daemonError}</span>
               <button
                 type="button"
-                onClick={() => void refreshBootstrap()}
+                onClick={() => void connectPreferredHostAndBootstrap()}
                 className="rounded border border-current px-2 py-0.5 font-medium"
               >
                 重试连接
@@ -1106,8 +2110,53 @@ export function App() {
                   role={cloudRole}
                   workspaceId={selectedCloudWsId}
                   onCreatePost={async (prompt) => {
-                    jumpToChatWithPrompt(prompt);
-                    return true;
+                    if (!selectedWsId) {
+                      jumpToChatWithPrompt(prompt);
+                      return true;
+                    }
+                    try {
+                      const titleHint =
+                        prompt.replace(/\s+/g, " ").trim().slice(0, 28) || "新建发布";
+                      const targetEngine = defaultRuntime.engineKind;
+                      const { session } = await daemonApi.createSession(
+                        selectedWsId,
+                        titleHint,
+                        targetEngine,
+                      );
+                      setSessionsByWs((prev) => ({
+                        ...prev,
+                        [selectedWsId]: [session, ...(prev[selectedWsId] ?? [])],
+                      }));
+                      const { runId } = await daemonApi.startTurn(session.id, {
+                        prompt,
+                        engineKind: targetEngine,
+                        model: {
+                          provider: activeProvider,
+                          modelId:
+                            targetEngine === "pi" && defaultRuntime.modelId
+                              ? defaultRuntime.modelId
+                              : activeModelId,
+                        },
+                        executionTarget,
+                        wslDistro: executionTarget === "wsl" ? (wslDistro ?? undefined) : undefined,
+                      });
+                      void daemonApi
+                        .subscribeRunEvents(runId, (ev) => {
+                          if (ev.type === "run_done") {
+                            setSessionUnreadStatus((prev) => ({
+                              ...prev,
+                              [session.id]: ev.status === "failed" ? "failed" : "completed",
+                            }));
+                            void refreshWorkspaceContext(selectedWsId);
+                          }
+                        })
+                        .catch(() => {});
+                      showToast("已交给 Lumi 处理");
+                      return true;
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : "提交发布任务失败");
+                      return false;
+                    }
                   }}
                   onPrefillNewTask={jumpToChatWithPrompt}
                   onGoAccounts={() => setActiveView("accounts")}
@@ -1158,6 +2207,9 @@ export function App() {
                   role={"owner" as const}
                   userEmail={lumiAccount?.user?.email ?? null}
                   workspaceId={selectedWsId}
+                  defaultRuntime={defaultRuntime}
+                  availableEngines={availableEngines}
+                  runtimeCatalogs={runtimeCatalogs}
                   onOpenConversation={(sessionId) => {
                     if (selectedWsId && sessionId) {
                       void selectSession(selectedWsId, sessionId);
@@ -1167,7 +2219,10 @@ export function App() {
                   onConversationsChanged={() => {
                     if (selectedWsId) void refreshWorkspaceContext(selectedWsId);
                   }}
-                  onOpenNotificationSettings={() => setShowSettingsModal(true)}
+                  onOpenNotificationSettings={() => {
+                    setSettingsInitialTab("notifications");
+                    setActiveView("settings");
+                  }}
                   onToast={showToast}
                 />
               </main>
@@ -1184,6 +2239,10 @@ export function App() {
                   workspaceLimit={10}
                   activeWorkspaceId={selectedCloudWsId}
                   initialTab={settingsInitialTab}
+                  defaultRuntime={defaultRuntime}
+                  availableEngines={availableEngines}
+                  runtimeCatalogs={runtimeCatalogs}
+                  onChangeDefaultRuntime={handleChangeDefaultRuntime}
                   onSelectWorkspace={handleSelectCloudWs}
                   onOpenNewWorkspace={() => {
                     setOnboardingTargetWsId(null);
@@ -1206,10 +2265,20 @@ export function App() {
                     }
                   }}
                   onSignOut={() => {
-                    void daemonApi.signOutLumiAccount().then(() => refreshBootstrap());
+                    void handleSignOutAll();
                   }}
                   onToast={showToast}
                   onTenantSwitched={async () => {
+                    resetChatEphemeralState();
+                    setExtraCloudWorkspaces([]);
+                    setSelectedCloudWsId(null);
+                    window.localStorage.removeItem(CLOUD_WS_KEY);
+                    setCloudQuota(null);
+                    setCloudCustomSkills([]);
+                    setMessages([]);
+                    setLocalApprovals([]);
+                    setSessionUnreadStatus({});
+                    clearSlashSkillsCache();
                     const snap = await daemonApi.syncLumiAccount();
                     setLumiAccount(snap);
                     await refreshBootstrap();
@@ -1218,7 +2287,21 @@ export function App() {
               </main>
             ) : (
               /* 对话页（1:1 还原截图：纯白画布 + 顶部会话标题与产物开关 + 纯净消息流 + 底部白底圆角输入框） */
-              <main className="relative flex min-w-0 flex-1 flex-col bg-card">
+              <main
+                onDragEnter={handleComposerDragEnter}
+                onDragOver={handleComposerDragOver}
+                onDragLeave={handleComposerDragLeave}
+                onDrop={handleComposerDrop}
+                className="relative flex min-w-0 flex-1 flex-col bg-card"
+              >
+                {isDraggingFiles && selectedWorkspace && (
+                  <div className="pointer-events-none absolute inset-3 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-harbor bg-card/85 backdrop-blur-xs">
+                    <div className="flex flex-col items-center gap-1.5 text-center">
+                      <Paperclip className="size-6 text-harbor" />
+                      <span className="text-sm font-medium text-foreground">松开以添加到对话</span>
+                    </div>
+                  </div>
+                )}
                 <header
                   className={`titlebar-drag flex h-12 shrink-0 items-center justify-between border-b border-border/60 bg-card px-5 ${
                     isWin && !rightOpen ? "pr-[148px]" : ""
@@ -1241,32 +2324,57 @@ export function App() {
                   </div>
 
                   <div className="titlebar-no-drag flex shrink-0 items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setRightOpen((v) => !v)}
-                      title={rightOpen ? "收起产物面板" : "展开产物面板"}
-                      className={`flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors ${
-                        rightOpen
-                          ? "border-border bg-muted text-foreground"
-                          : "border-transparent text-muted-foreground hover:bg-accent hover:text-foreground"
-                      }`}
-                    >
-                      <PanelRight className="size-3.5" />
-                      <span className="font-mono tabular-nums">{mediaItems.length}</span>
-                    </button>
+                    {!rightOpen && (
+                      <button
+                        type="button"
+                        onClick={() => setRightOpen(true)}
+                        title={`展开右侧边栏 (${isMac ? "⌘L" : "Ctrl+L"})`}
+                        aria-label="展开右侧边栏"
+                        className="flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-transparent px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                      >
+                        <PanelRight className="size-3.5" />
+                        <span className="font-mono tabular-nums">{mediaItems.length}</span>
+                      </button>
+                    )}
                   </div>
                 </header>
 
                 {actionNotice && (
-                  <div className="flex items-center justify-between border-b border-border bg-[var(--status-warn-bg)] px-5 py-1.5 text-xs text-[var(--status-warn-fg)]">
-                    <span>{actionNotice}</span>
-                    <button
-                      type="button"
-                      onClick={() => setActionNotice(null)}
-                      className="cursor-pointer text-xs underline"
-                    >
-                      关闭
-                    </button>
+                  <div className="flex items-center justify-between gap-2 border-b border-border bg-[var(--status-warn-bg)] px-5 py-1.5 text-xs text-[var(--status-warn-fg)]">
+                    <span className="min-w-0 flex-1 truncate">{actionNotice}</span>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {!activeRunId &&
+                        selectedSessionId &&
+                        lastUserPromptRef.current[selectedSessionId] && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const lastPrompt = lastUserPromptRef.current[selectedSessionId];
+                              if (lastPrompt) void startTurnImmediately(lastPrompt);
+                            }}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded border border-current/40 px-2 py-0.5 text-[11px] font-medium hover:bg-black/5"
+                          >
+                            <RotateCcw className="size-3" />
+                            <span>重试</span>
+                          </button>
+                        )}
+                      {!activeRunId && selectedSessionId && (
+                        <button
+                          type="button"
+                          onClick={() => void startTurnImmediately("请继续完成刚才的任务")}
+                          className="cursor-pointer rounded border border-current/40 px-2 py-0.5 text-[11px] font-medium hover:bg-black/5"
+                        >
+                          继续
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setActionNotice(null)}
+                        className="cursor-pointer text-xs underline"
+                      >
+                        关闭
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1283,38 +2391,15 @@ export function App() {
                       : "今天做什么？"
                   }
                   welcomeSubtitle="使用 @ 引用本地素材、账号或文档，/ 调用运营技能"
-                  starterCards={[
-                    {
-                      title: "改写多平台社媒文案",
-                      desc: "把核心卖点拆成 TikTok、Instagram、X 合规发布稿",
-                      prompt:
-                        "/platform_adapter 结合品牌知识库，把这份卖点改写成 TikTok、Instagram 和 X 的发布文案：",
-                    },
-                    {
-                      title: "本地视频拆解与剪辑",
-                      desc: "直接扫描本地文件夹原片并输出成片，不上传原片",
-                      prompt:
-                        "/reels_scripting 扫描本机素材目录里的视频，结合品牌知识库给出剪辑与口播方案",
-                    },
-                    {
-                      title: "合规体检 + 本机签核",
-                      desc: "检查画幅、违禁词并生成发布签核卡，签字再发",
-                      prompt: "/publishing 核对本地成片规格与违禁词，检查通过后生成待签核发布卡",
-                    },
-                    {
-                      title: "评论与数据复盘",
-                      desc: "结合账号表现给出下周高转化选题方向",
-                      prompt: "结合品牌知识库和近期账号表现，输出下周 5 条高转化短视频选题",
-                    },
-                  ]}
-                  onSelectStarterPrompt={(prompt) => setInputText(prompt)}
+                  starterCards={STARTER_CARDS}
+                  onSelectStarterPrompt={handleSelectStarterPrompt}
                   matchMentionedMedia={matchMentionedMedia}
                   localFileUrl={localFileUrl}
-                  onPreviewMedia={(item) => setInlinePreviewItem(item)}
-                  sessionApprovals={localApprovals.filter(
-                    (a) => a.status === "pending" || a.status === "failed",
-                  )}
-                  onApprovalAction={(apr, action) => void handleLocalApprovalAction(apr, action)}
+                  localFileUrlByPath={localFileUrlByPath}
+                  onPreviewMedia={handlePreviewMedia}
+                  sessionApprovals={currentSessionApprovals}
+                  onApprovalUpdated={handleLocalApprovalUpdated}
+                  onApprovalAction={handleApprovalActionStable}
                   composerSlot={
                     <div className="relative">
                       <AtMentionPopover
@@ -1355,15 +2440,19 @@ export function App() {
                             </button>
                           </div>
                           <div className="max-h-56 divide-y divide-border/60 overflow-y-auto">
-                            {filteredSkills.map((sk) => (
+                            {filteredSkills.map((sk, idx) => (
                               <button
                                 key={sk.name}
                                 type="button"
+                                onMouseEnter={() => setSkillActiveIdx(idx)}
                                 onClick={() => {
                                   setInputText(`/${sk.name} `);
                                   setShowSkillPalette(false);
+                                  composerRef.current?.focus();
                                 }}
-                                className="flex w-full cursor-pointer items-start justify-between gap-3 px-3.5 py-2 text-left transition-colors hover:bg-muted"
+                                className={`flex w-full cursor-pointer items-start justify-between gap-3 px-3.5 py-2 text-left transition-colors ${
+                                  idx === safeSkillIdx ? "bg-muted" : "hover:bg-muted/70"
+                                }`}
                               >
                                 <div className="min-w-0">
                                   <div className="font-mono text-xs font-semibold text-tide">
@@ -1392,19 +2481,57 @@ export function App() {
                                 </span>
                                 <span className="truncate text-foreground">{item.text}</span>
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const next = queuedPromptsRef.current.filter(
-                                    (q) => q.id !== item.id,
-                                  );
-                                  queuedPromptsRef.current = next;
-                                  setQueuedPrompts(next);
-                                }}
-                                className="shrink-0 cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-                              >
-                                <X className="size-3" />
-                              </button>
+                              <div className="flex shrink-0 items-center gap-1">
+                                {!activeRunId && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next = queuedPromptsRef.current.filter(
+                                        (q) => q.id !== item.id,
+                                      );
+                                      queuedPromptsRef.current = next;
+                                      setQueuedPrompts(next);
+                                      void startTurnImmediately(item.text);
+                                    }}
+                                    title="立即发送"
+                                    className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-medium text-foreground hover:bg-accent"
+                                  >
+                                    发送
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = queuedPromptsRef.current.filter(
+                                      (q) => q.id !== item.id,
+                                    );
+                                    queuedPromptsRef.current = next;
+                                    setQueuedPrompts(next);
+                                    setInputText((prev) =>
+                                      prev.trim() ? `${prev}\n${item.text}` : item.text,
+                                    );
+                                    composerRef.current?.focus();
+                                  }}
+                                  title="放回编辑"
+                                  className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                >
+                                  <CornerUpLeft className="size-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = queuedPromptsRef.current.filter(
+                                      (q) => q.id !== item.id,
+                                    );
+                                    queuedPromptsRef.current = next;
+                                    setQueuedPrompts(next);
+                                  }}
+                                  title="移除"
+                                  className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                >
+                                  <X className="size-3" />
+                                </button>
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -1430,21 +2557,14 @@ export function App() {
                                         <img
                                           src={url}
                                           alt={att.label}
+                                          decoding="async"
                                           className="size-10 shrink-0 rounded-lg object-cover"
                                         />
                                       ) : att.mediaKind === "video" ? (
-                                        <div className="relative size-10 shrink-0 overflow-hidden rounded-lg bg-foreground/90">
-                                          <video
-                                            src={`${url}#t=0.1`}
-                                            muted
-                                            playsInline
-                                            preload="metadata"
-                                            className="size-full object-cover"
-                                          >
-                                            <track kind="captions" />
-                                          </video>
-                                          <span className="absolute inset-0 flex items-center justify-center bg-black/25">
-                                            <Play className="size-3 fill-white text-white" />
+                                        <div className="relative grid size-10 shrink-0 place-items-center overflow-hidden rounded-lg bg-foreground/90 text-background">
+                                          <Film className="size-4 opacity-85" />
+                                          <span className="absolute right-0.5 bottom-0.5 grid size-4 place-items-center rounded-full bg-background/90 text-foreground shadow-xs">
+                                            <Play className="ml-0.5 size-2.5 fill-current" />
                                           </span>
                                         </div>
                                       ) : (
@@ -1483,12 +2603,15 @@ export function App() {
                               return (
                                 <span
                                   key={att.id}
+                                  title={att.sublabel}
                                   className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs text-foreground"
                                 >
                                   {att.kind === "account" && att.platform ? (
                                     <PlatformIcon platform={att.platform} className="size-3.5" />
+                                  ) : att.kind === "directory" ? (
+                                    <Folder className="size-3.5 text-harbor" />
                                   ) : (
-                                    <FileText className="size-3.5 text-muted-foreground" />
+                                    <FileText className="size-3.5 text-harbor" />
                                   )}
                                   <span className="max-w-[160px] truncate">{att.label}</span>
                                   <button
@@ -1513,6 +2636,7 @@ export function App() {
                           rows={2}
                           spellCheck={false}
                           value={inputText}
+                          onPaste={handleComposerPaste}
                           onChange={(e) => {
                             const nextVal = e.target.value;
                             setInputText(nextVal);
@@ -1531,6 +2655,7 @@ export function App() {
                             }
                           }}
                           onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                             if (mentionOpen) {
                               const list = mentionItemsRef.current;
                               if (e.key === "ArrowDown") {
@@ -1559,6 +2684,34 @@ export function App() {
                                 e.preventDefault();
                                 setMentionOpen(false);
                                 setMentionMatch(null);
+                                return;
+                              }
+                            }
+                            if (skillPopupOpen && !mentionOpen) {
+                              if (e.key === "ArrowDown") {
+                                e.preventDefault();
+                                setSkillActiveIdx((i) => (i + 1) % filteredSkills.length);
+                                return;
+                              }
+                              if (e.key === "ArrowUp") {
+                                e.preventDefault();
+                                setSkillActiveIdx(
+                                  (i) => (i - 1 + filteredSkills.length) % filteredSkills.length,
+                                );
+                                return;
+                              }
+                              if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+                                const picked = filteredSkills[safeSkillIdx];
+                                if (picked) {
+                                  e.preventDefault();
+                                  setInputText(`/${picked.name} `);
+                                  setShowSkillPalette(false);
+                                  return;
+                                }
+                              }
+                              if (e.key === "Escape") {
+                                e.preventDefault();
+                                setShowSkillPalette(false);
                                 return;
                               }
                             }
@@ -1609,15 +2762,66 @@ export function App() {
                               <span>技能</span>
                             </button>
                             {selectedWorkspace && (
-                              <button
-                                type="button"
-                                onClick={() => void handleChangeLocalDir()}
-                                title={`更换本地素材文件夹（当前：${selectedWorkspace.rootDir}）`}
-                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-muted hover:text-foreground"
-                              >
-                                <Plus className="size-3.5" />
-                                <FolderOpen className="size-3.5" />
-                              </button>
+                              <>
+                                <input
+                                  ref={filePickerFallbackRef}
+                                  type="file"
+                                  multiple
+                                  hidden
+                                  onChange={(e) => {
+                                    const files = Array.from(e.target.files ?? []);
+                                    if (files.length > 0) void handleAttachRawFiles(files);
+                                    e.target.value = "";
+                                  }}
+                                />
+                                <Popover open={attachMenuOpen} onOpenChange={setAttachMenuOpen}>
+                                  <PopoverTrigger asChild>
+                                    <button
+                                      type="button"
+                                      disabled={attachingFiles}
+                                      title="添加本地文件或文件夹（支持直接粘贴与拖拽）"
+                                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                                    >
+                                      {attachingFiles ? (
+                                        <Loader2 className="size-3.5 animate-spin" />
+                                      ) : (
+                                        <Paperclip className="size-3.5" />
+                                      )}
+                                      <span>文件</span>
+                                    </button>
+                                  </PopoverTrigger>
+                                  <PopoverContent align="start" side="top" className="w-44 p-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handlePickFiles()}
+                                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent"
+                                    >
+                                      <FilePlus2 className="size-3.5 text-muted-foreground" />
+                                      <span>添加文件</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handlePickDirectories()}
+                                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent"
+                                    >
+                                      <FolderPlus className="size-3.5 text-muted-foreground" />
+                                      <span>添加文件夹</span>
+                                    </button>
+                                    <div className="my-1 h-px bg-border/60" />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setAttachMenuOpen(false);
+                                        void handleChangeLocalDir();
+                                      }}
+                                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                                    >
+                                      <FolderOpen className="size-3.5" />
+                                      <span>更换工作区目录</span>
+                                    </button>
+                                  </PopoverContent>
+                                </Popover>
+                              </>
                             )}
                           </div>
 
@@ -1627,20 +2831,28 @@ export function App() {
                               activePiModelId={activeModelId}
                               health={health}
                               runtimeState={runtimeState}
+                              catalogs={runtimeCatalogs}
                               loadingRuntimeState={loadingRuntimeState}
                               onSelectEngine={(eng) => setActiveEngine(eng)}
                               onSelectModel={(eng, model) =>
                                 void handleUpdateRuntimeOption(eng, { model })
                               }
+                              onSelectEngineAndModel={(eng, model) =>
+                                void handleSelectEngineAndModel(eng, model)
+                              }
                               onSelectEffort={(effort) =>
                                 void handleUpdateRuntimeOption(activeEngine, { effort })
                               }
                               onRefresh={() => void refreshBootstrap()}
-                              fetchModelsForEngine={async (eng) => {
-                                if (!selectedSessionId) return null;
-                                return daemonApi
-                                  .getSessionRuntimeState(selectedSessionId, eng)
+                              fetchModelsForEngine={async (eng, refresh = false) => {
+                                const res = await daemonApi
+                                  .getRuntimeCatalog({ engineKind: eng, refresh })
                                   .catch(() => null);
+                                const st = res?.catalogs[eng] ?? null;
+                                if (st && st.models.length > 0) {
+                                  setRuntimeCatalogs((prev) => ({ ...prev, [eng]: st }));
+                                }
+                                return st;
                               }}
                             />
 
@@ -1657,7 +2869,7 @@ export function App() {
                             {activeRunId && !inputText.trim() ? (
                               <button
                                 type="button"
-                                onClick={() => void daemonApi.cancelRun(activeRunId)}
+                                onClick={handleCancelActiveRun}
                                 title="停止"
                                 className="flex size-8 cursor-pointer items-center justify-center rounded-full bg-foreground text-background transition hover:opacity-85"
                               >
@@ -1667,7 +2879,7 @@ export function App() {
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => void daemonApi.cancelRun(activeRunId)}
+                                  onClick={handleCancelActiveRun}
                                   title="停止"
                                   className="flex size-7 cursor-pointer items-center justify-center rounded-full border border-border text-muted-foreground transition hover:bg-muted hover:text-foreground"
                                 >
@@ -1709,31 +2921,15 @@ export function App() {
               </main>
             )}
 
-            {/* 右侧「产物」面板（1:1 还原截图） */}
+            {/* 右侧「产物」面板（支持折叠与拖拽调宽） */}
             {rightOpen && !isNonChatPage && (
               <InspectorPane
                 workspace={selectedWorkspace}
                 mediaItems={mediaItems}
-                onChangeLocalDir={() => void handleChangeLocalDir()}
-                onRefreshMedia={() => {
-                  if (selectedWsId) void refreshWorkspaceContext(selectedWsId);
-                }}
-                onPickMediaIntoPrompt={(item) => {
-                  const opt: MentionOption = {
-                    id: `media:${item.path}`,
-                    kind: "media",
-                    label: item.name,
-                    sublabel: item.relativePath,
-                    insertion: `@${item.relativePath}`,
-                    mediaKind: item.kind,
-                    mediaItem: item,
-                  };
-                  setActiveView("chat");
-                  setAttachedMentions((prev) =>
-                    prev.some((x) => x.id === opt.id) ? prev : [...prev, opt],
-                  );
-                  requestAnimationFrame(() => composerRef.current?.focus());
-                }}
+                onToggleCollapse={handleCollapseRightPane}
+                onChangeLocalDir={handleChangeLocalDir}
+                onRefreshMedia={handleRefreshMediaManual}
+                onPickMediaIntoPrompt={handlePickMediaIntoPrompt}
               />
             )}
           </div>
@@ -1762,6 +2958,10 @@ export function App() {
                     >
                       <track kind="captions" />
                     </video>
+                  ) : inlinePreviewItem.kind === "audio" ? (
+                    <audio src={localFileUrl(inlinePreviewItem)} controls className="w-full p-6">
+                      <track kind="captions" />
+                    </audio>
                   ) : (
                     <img
                       src={localFileUrl(inlinePreviewItem)}

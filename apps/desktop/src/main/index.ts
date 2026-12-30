@@ -10,7 +10,9 @@ import {
   BrowserWindow,
   dialog,
   ipcMain,
+  Menu,
   Notification,
+  nativeTheme,
   net,
   powerMonitor,
   safeStorage,
@@ -23,6 +25,39 @@ import { DesktopAutoUpdater } from "./updater.ts";
 let activeOAuthCancel: (() => void) | null = null;
 let hostManager: DaemonHostManager | null = null;
 let autoUpdaterManager: DesktopAutoUpdater | null = null;
+
+interface PersistedHostPreference {
+  target: HostTarget;
+  distro: string | null;
+}
+
+function hostPrefFilePath(): string {
+  const dir = app.getPath("userData");
+  mkdirSync(dir, { recursive: true });
+  return join(dir, "host-pref.json");
+}
+
+function readHostPreference(): PersistedHostPreference {
+  try {
+    const file = hostPrefFilePath();
+    if (!existsSync(file)) return { target: "local", distro: null };
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<PersistedHostPreference>;
+    return {
+      target: parsed.target === "wsl" ? "wsl" : "local",
+      distro: typeof parsed.distro === "string" && parsed.distro.trim() ? parsed.distro : null,
+    };
+  } catch {
+    return { target: "local", distro: null };
+  }
+}
+
+function writeHostPreference(pref: PersistedHostPreference): void {
+  try {
+    writeFileSync(hostPrefFilePath(), JSON.stringify(pref, null, 2), "utf8");
+  } catch {
+    // 忽略偏好写入异常
+  }
+}
 
 // 确保 Electron 渲染层访问本机/WSL Loopback Daemon（127.0.0.1）永远不走用户 HTTP 代理
 process.env.NO_PROXY = "localhost,127.0.0.1,::1";
@@ -430,13 +465,31 @@ function createMainWindow(): BrowserWindow {
   return win;
 }
 
+function installMacApplicationMenu(): void {
+  if (process.platform !== "darwin") return;
+  const template: Electron.MenuItemConstructorOptions[] = [
+    { role: "appMenu" },
+    { role: "fileMenu" },
+    { role: "editMenu" },
+    { role: "viewMenu" },
+    { role: "windowMenu" },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 app.whenReady().then(() => {
   hydrateMacLoginShellPath();
+  installMacApplicationMenu();
   if (process.platform === "win32") {
     app.setAppUserModelId("com.solomcn.lumi.desktop");
   }
 
   hostManager = new DaemonHostManager(resolveRepoRootFromMain(__dirname), hydrateDaemonSecretsTo);
+  const savedHostPref = readHostPreference();
+  if (savedHostPref.target === "wsl" && process.platform === "win32") {
+    // 重启后若上次停留在 WSL，主进程第一时间直接预拉起 WSL Daemon，避免窗口就绪后超时回退到 Windows
+    void hostManager.switchHost("wsl", savedHostPref.distro).catch(() => undefined);
+  }
   void hostManager.ensureLocalDaemon();
 
   autoUpdaterManager = new DesktopAutoUpdater({
@@ -464,7 +517,9 @@ app.whenReady().then(() => {
     "lumi:switchHost",
     async (_ev, payload: { target: HostTarget; distro?: string | null }) => {
       if (!hostManager) throw new Error("hostManager 未初始化");
-      return hostManager.switchHost(payload.target, payload.distro);
+      const status = await hostManager.switchHost(payload.target, payload.distro);
+      writeHostPreference({ target: status.activeTarget, distro: status.activeDistro });
+      return status;
     },
   );
 
@@ -475,6 +530,38 @@ app.whenReady().then(() => {
     });
     if (res.canceled || res.filePaths.length === 0) return null;
     return res.filePaths[0] ?? null;
+  });
+
+  ipcMain.handle("lumi:pickFiles", async () => {
+    const res = await dialog.showOpenDialog({
+      properties: ["openFile", "multiSelections"],
+      title: "选择本地文件",
+    });
+    if (res.canceled) return [];
+    return res.filePaths;
+  });
+
+  ipcMain.handle("lumi:pickDirectories", async () => {
+    const res = await dialog.showOpenDialog({
+      properties: ["openDirectory", "multiSelections"],
+      title: "选择本地文件夹",
+    });
+    if (res.canceled) return [];
+    return res.filePaths;
+  });
+
+  ipcMain.handle("lumi:revealInFolder", (_ev, rawPath: string) => {
+    const p = rawPath.trim();
+    if (!p) return { ok: false };
+    let target = p;
+    if (process.platform === "win32") {
+      const mntMatch = /^\/mnt\/([a-zA-Z])\/(.*)$/.exec(p);
+      if (mntMatch?.[1] && mntMatch[2] !== undefined) {
+        target = `${mntMatch[1].toUpperCase()}:\\${mntMatch[2].replace(/\//g, "\\")}`;
+      }
+    }
+    shell.showItemInFolder(target);
+    return { ok: true };
   });
 
   ipcMain.handle("lumi:openExternal", async (_ev, rawUrl: string) => {
@@ -632,10 +719,11 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle("lumi:setTheme", (ev, theme: "dark" | "light") => {
+  ipcMain.handle("lumi:setTheme", (ev, theme: "dark" | "light" | "system") => {
+    nativeTheme.themeSource = theme;
     const win = BrowserWindow.fromWebContents(ev.sender);
     if (!win) return;
-    const isDark = theme === "dark";
+    const isDark = theme === "dark" || (theme === "system" && nativeTheme.shouldUseDarkColors);
     win.setBackgroundColor(isDark ? "#141518" : "#f7f7f7");
     if (process.platform === "win32") {
       win.setTitleBarOverlay({

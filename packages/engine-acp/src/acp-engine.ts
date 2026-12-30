@@ -12,6 +12,11 @@ import type { EngineKind, RuntimeOptionChoice, SessionRuntimeState } from "@lumi
 import { AcpJsonRpcPeer } from "./acp-peer.ts";
 import { detectInstalledCliEngines } from "./detect.ts";
 import { buildCleanCliEnv, ensureSafeWorkspaceDir, normalizeMcpServerKey } from "./env-utils.ts";
+import {
+  catalogToRuntimeState,
+  getCachedEngineCatalog,
+  saveCachedEngineCatalog,
+} from "./model-catalog.ts";
 
 const CLAUDE_NATIVE_MODELS: RuntimeOptionChoice[] = [
   { value: "default", name: "Claude Code（默认）" },
@@ -551,9 +556,15 @@ interface NativeSessionState {
 export class AcpCliEngine implements LumiAgentEngine {
   readonly kind: Exclude<EngineKind, "pi">;
   private readonly liveSessions = new Map<string, LiveAcpSession>();
+  private readonly inFlightSessionCreates = new Map<string, Promise<LiveAcpSession>>();
+  private readonly desiredConfig = new Map<
+    string,
+    { model: string | null; effort: string | null }
+  >();
   private readonly activeFallbackProcs = new Map<string, ChildProcess>();
   private readonly activeAcpTurns = new Map<string, LiveAcpSession>();
   private readonly nativeSessions = new Map<string, NativeSessionState>();
+  private probeInFlight: Promise<SessionRuntimeState | null> | null = null;
 
   constructor(kind: Exclude<EngineKind, "pi">) {
     this.kind = kind;
@@ -639,8 +650,39 @@ export class AcpCliEngine implements LumiAgentEngine {
     ) {
       return existing;
     }
-    const prevModel = existing?.currentModel ?? null;
-    const prevEffort = existing?.currentEffort ?? null;
+    const inflight = this.inFlightSessionCreates.get(sessionId);
+    if (inflight) return inflight;
+
+    const createPromise = this.createAcpSessionInternal(
+      sessionId,
+      safeCwd,
+      desiredFingerprint,
+      spec,
+      mcpServersList,
+      externalSessionId,
+      onExternalSessionId,
+    ).finally(() => {
+      if (this.inFlightSessionCreates.get(sessionId) === createPromise) {
+        this.inFlightSessionCreates.delete(sessionId);
+      }
+    });
+    this.inFlightSessionCreates.set(sessionId, createPromise);
+    return createPromise;
+  }
+
+  private async createAcpSessionInternal(
+    sessionId: string,
+    safeCwd: string,
+    desiredFingerprint: string | null,
+    spec: { command: string; args: string[] },
+    mcpServersList?: McpHttpServerConfig[],
+    externalSessionId?: string | null,
+    onExternalSessionId?: (id: string) => void,
+  ): Promise<LiveAcpSession> {
+    const existing = this.liveSessions.get(sessionId);
+    const desired = this.desiredConfig.get(sessionId);
+    const prevModel = desired?.model ?? existing?.currentModel ?? null;
+    const prevEffort = desired?.effort ?? existing?.currentEffort ?? null;
     const savedSessionId = existing?.acpSessionId ?? externalSessionId ?? null;
     if (existing) {
       this.disposeSession(sessionId);
@@ -763,6 +805,17 @@ export class AcpCliEngine implements LumiAgentEngine {
       }
 
       const cfg = extractAcpConfigState(openRes.configOptions, openRes.models);
+      if (cfg.models.length > 0) {
+        saveCachedEngineCatalog({
+          engineKind: this.kind,
+          supportsSteer: false,
+          models: cfg.models,
+          efforts: cfg.efforts,
+          defaultModel: cfg.currentModel,
+          defaultEffort: cfg.currentEffort,
+          updatedAt: Date.now(),
+        });
+      }
       const session: LiveAcpSession = {
         proc,
         peer,
@@ -856,14 +909,98 @@ export class AcpCliEngine implements LumiAgentEngine {
     };
   }
 
+  async probeModelCatalog(opts?: {
+    refresh?: boolean;
+    workspaceDir?: string;
+  }): Promise<SessionRuntimeState | null> {
+    if (!opts?.refresh) {
+      const cached = getCachedEngineCatalog(this.kind);
+      if (cached) return catalogToRuntimeState(cached);
+    }
+    if (this.probeInFlight) return this.probeInFlight;
+
+    this.probeInFlight = (async (): Promise<SessionRuntimeState | null> => {
+      const detected = await detectInstalledCliEngines({ refresh: opts?.refresh });
+      const info = detected.find((d) => d.kind === this.kind);
+      if (!info?.available || !info.resolvedPath) return null;
+      const spec = this.getAcpSpawnSpec(info.resolvedPath);
+      if (!spec) {
+        return this.toNativeRuntimeState("__probe__");
+      }
+
+      const safeCwd = ensureSafeWorkspaceDir(opts?.workspaceDir || process.cwd(), "probe");
+      const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(spec.command);
+      const proc = spawn(spec.command, spec.args, {
+        cwd: safeCwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        shell: isWinCmd,
+        windowsHide: true,
+        env: buildCleanCliEnv(spec.command),
+      });
+      if (!proc.stdout || !proc.stdin) {
+        proc.kill();
+        return null;
+      }
+      const peer = new AcpJsonRpcPeer(proc.stdout, proc.stdin, {});
+      try {
+        await peer.request(
+          "initialize",
+          {
+            protocolVersion: 1,
+            clientInfo: { name: "lumi-desktop", version: "0.1.0" },
+            clientCapabilities: {},
+          },
+          30_000,
+        );
+        const openRes = await peer.request<{
+          sessionId?: string;
+          configOptions?: AcpConfigOptionRaw[];
+          models?: {
+            currentModelId?: string;
+            availableModels?: Array<{ modelId?: string; name?: string }>;
+          };
+        }>("session/new", { cwd: safeCwd, mcpServers: [] }, 30_000);
+        const cfg = extractAcpConfigState(openRes?.configOptions, openRes?.models);
+        if (cfg.models.length > 0) {
+          const entry = {
+            engineKind: this.kind,
+            supportsSteer: false,
+            models: cfg.models,
+            efforts: cfg.efforts,
+            defaultModel: cfg.currentModel,
+            defaultEffort: cfg.currentEffort,
+            updatedAt: Date.now(),
+          };
+          saveCachedEngineCatalog(entry);
+          return catalogToRuntimeState(entry);
+        }
+        return null;
+      } catch {
+        const cached = getCachedEngineCatalog(this.kind);
+        return cached ? catalogToRuntimeState(cached) : null;
+      } finally {
+        peer.close();
+        proc.kill("SIGTERM");
+      }
+    })().finally(() => {
+      this.probeInFlight = null;
+    });
+
+    return this.probeInFlight;
+  }
+
   async getSessionRuntimeState(
     sessionId: string,
     workspaceDir: string,
-    options?: { externalSessionId?: string | null; mcpServers?: McpHttpServerConfig[] },
   ): Promise<SessionRuntimeState> {
     const existing = this.liveSessions.get(sessionId);
     if (existing && !existing.peer.closed) {
       return this.toRuntimeState(existing);
+    }
+    const desired = this.desiredConfig.get(sessionId);
+    const cached = getCachedEngineCatalog(this.kind);
+    if (cached) {
+      return catalogToRuntimeState(cached, desired);
     }
     const detected = await detectInstalledCliEngines();
     const info = detected.find((d) => d.kind === this.kind);
@@ -874,23 +1011,70 @@ export class AcpCliEngine implements LumiAgentEngine {
     if (!spec) {
       return this.toNativeRuntimeState(sessionId);
     }
-    const live = await this.getOrCreateAcpSession(
-      sessionId,
-      sessionId,
-      workspaceDir,
-      spec,
-      options?.mcpServers,
-      options?.externalSessionId,
-    );
-    return this.toRuntimeState(live);
+    // 首次无缓存时走轻量目录探针（零 MCP、探测完落盘供后续秒读），绝不残留多余会话进程
+    const probed = await this.probeModelCatalog({ workspaceDir });
+    const fresh = getCachedEngineCatalog(this.kind);
+    if (fresh) return catalogToRuntimeState(fresh, desired);
+    return probed ?? this.toRuntimeState(undefined);
   }
 
   async setSessionConfig(
     sessionId: string,
     workspaceDir: string,
     patch: { model?: string; effort?: string },
-    options?: { externalSessionId?: string | null; mcpServers?: McpHttpServerConfig[] },
   ): Promise<SessionRuntimeState> {
+    const prev = this.desiredConfig.get(sessionId) ?? { model: null, effort: null };
+    const next = {
+      model: patch.model !== undefined ? patch.model : prev.model,
+      effort: patch.effort !== undefined ? patch.effort : prev.effort,
+    };
+    this.desiredConfig.set(sessionId, next);
+
+    const existing = this.liveSessions.get(sessionId);
+    if (existing && !existing.peer.closed) {
+      const applyOption = async (configId: string, value: string) => {
+        const res = await existing.peer.request<{ configOptions?: AcpConfigOptionRaw[] }>(
+          "session/set_config_option",
+          {
+            sessionId: existing.acpSessionId,
+            configId,
+            value,
+          },
+          15_000,
+        );
+        if (Array.isArray(res?.configOptions) && res.configOptions.length > 0) {
+          const cfg = extractAcpConfigState(res.configOptions);
+          existing.modelConfigId = cfg.modelConfigId;
+          existing.effortConfigId = cfg.effortConfigId;
+          existing.currentModel = cfg.currentModel;
+          existing.models = cfg.models;
+          existing.currentEffort = cfg.currentEffort;
+          existing.efforts = cfg.efforts;
+          if (cfg.models.length > 0) {
+            saveCachedEngineCatalog({
+              engineKind: this.kind,
+              supportsSteer: false,
+              models: cfg.models,
+              efforts: cfg.efforts,
+              defaultModel: cfg.currentModel,
+              defaultEffort: cfg.currentEffort,
+              updatedAt: Date.now(),
+            });
+          }
+        }
+      };
+
+      if (patch.model) {
+        await applyOption(existing.modelConfigId, patch.model);
+        existing.currentModel = patch.model;
+      }
+      if (patch.effort) {
+        await applyOption(existing.effortConfigId, patch.effort);
+        existing.currentEffort = patch.effort;
+      }
+      return this.toRuntimeState(existing);
+    }
+
     const detected = await detectInstalledCliEngines();
     const info = detected.find((d) => d.kind === this.kind);
     if (!info?.available || !info.resolvedPath) {
@@ -903,46 +1087,22 @@ export class AcpCliEngine implements LumiAgentEngine {
       if (patch.effort !== undefined) nativeState.currentEffort = patch.effort;
       return this.toNativeRuntimeState(sessionId);
     }
-    const live = await this.getOrCreateAcpSession(
-      sessionId,
-      sessionId,
-      workspaceDir,
-      spec,
-      options?.mcpServers,
-      options?.externalSessionId,
-    );
 
-    const applyOption = async (configId: string, value: string) => {
-      const res = await live.peer.request<{ configOptions?: AcpConfigOptionRaw[] }>(
-        "session/set_config_option",
-        {
-          sessionId: live.acpSessionId,
-          configId,
-          value,
-        },
-        15_000,
-      );
-      if (Array.isArray(res?.configOptions) && res.configOptions.length > 0) {
-        const cfg = extractAcpConfigState(res.configOptions);
-        live.modelConfigId = cfg.modelConfigId;
-        live.effortConfigId = cfg.effortConfigId;
-        live.currentModel = cfg.currentModel;
-        live.models = cfg.models;
-        live.currentEffort = cfg.currentEffort;
-        live.efforts = cfg.efforts;
+    // 延迟启动：未发消息前不冷启 ACP 进程，直接写入 desiredConfig 并秒回目录状态
+    const cached = getCachedEngineCatalog(this.kind);
+    if (cached) {
+      return catalogToRuntimeState(cached, next);
+    }
+    const probed = await this.probeModelCatalog({ workspaceDir });
+    const fresh = getCachedEngineCatalog(this.kind);
+    if (fresh) return catalogToRuntimeState(fresh, next);
+    return (
+      probed ?? {
+        ...this.toRuntimeState(undefined),
+        currentModel: next.model,
+        currentEffort: next.effort,
       }
-    };
-
-    if (patch.model) {
-      await applyOption(live.modelConfigId, patch.model);
-      live.currentModel = patch.model;
-    }
-    if (patch.effort) {
-      await applyOption(live.effortConfigId, patch.effort);
-      live.currentEffort = patch.effort;
-    }
-
-    return this.toRuntimeState(live);
+    );
   }
 
   async runTurn(request: EngineRunRequest): Promise<EngineRunResult> {

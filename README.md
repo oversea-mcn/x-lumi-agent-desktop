@@ -1,100 +1,124 @@
-# Lumi Desktop
+<div align="center">
+  <img src="apps/desktop/resources/icon.png" alt="Lumi Desktop" width="84" height="84" />
+  <h1>Lumi Desktop</h1>
+  <p>面向海外社媒运营的跨平台 AI 桌面工作台</p>
 
-Lumi Desktop 是面向海外社媒 AI 运营的跨平台桌面端应用（macOS / Windows / Linux），结合**本机算力**与 **Lumi 云端协作能力**：大体积视频素材、FFmpeg 剪辑、Agent 产物与发布签核留在本地，品牌空间、社媒/广告账号与品牌知识库同步云端。
+  <p>
+    <a href="https://download.solomcn.com">
+      <img src="https://img.shields.io/badge/Download-download.solomcn.com-2563eb?style=flat-square" alt="Download" />
+    </a>
+    <a href="https://github.com/oversea-mcn/x-lumi-agent-desktop/releases">
+      <img src="https://img.shields.io/github/v/release/oversea-mcn/x-lumi-agent-desktop?include_prereleases&style=flat-square" alt="Release" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" />
+    </a>
+    <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-555?style=flat-square" alt="Platforms" />
+  </p>
 
-## 核心特性
+  <p>
+    <a href="https://download.solomcn.com">官方下载</a> ·
+    <a href="https://github.com/oversea-mcn/x-lumi-agent-desktop/releases">历史版本</a> ·
+    <a href="CONTRIBUTING.md">参与贡献</a> ·
+    <a href="SECURITY.md">安全说明</a>
+  </p>
+</div>
 
-- **多引擎 Agent 运行时**：内置 Pi SDK（支持 OpenRouter / DeepSeek / OpenAI 兼容协议）并原生挂载本机 CLI 引擎（Antigravity `agy` / Claude Code / Codex / Gemini CLI），支持实时模型切换、Effort 档位与上下文占用指示。
-- **Windows + WSL 双宿主托管**：Electron 主进程原生托管 Windows 本机与 WSL 发行版后台服务，一键切换执行环境。
-- **本地优先的素材与产物**：视频、图片、字幕直接扫描并流式预览本地文件夹，不提前上传 OSS；只有人工点击「签字发布」时才执行外发。
-- **全套海外运营工作台**：对齐 Lumi 云端界面，集成空间引导（Onboarding）、品牌知识库与账号人设、社媒/广告账号授权、发布排期与签核、评论与自动回复规则、广告投放、数据看板、定时任务与空间设置。
-- **安全边界**：凭据仅通过操作系统钥匙串（macOS Keychain / Windows DPAPI）加密保存；不可逆外发强制人工签核、绝不自动重试。
+---
+
+## 产品简介
+
+**Lumi Desktop** 是一款专为海外社媒运营打造的 AI 桌面客户端，覆盖从素材整理、选题策划、视频理解、多平台文案改写，到排期发布、评论互动与数据复盘的完整工作流。
+
+你可以直接在电脑上打开本地素材目录，通过对话让 AI 查看视频与图片内容、生成符合 TikTok / Instagram / X / YouTube / Facebook 等平台调性的发布方案，并在人工确认后一键发布或定时排期。
+
+## 核心功能
+
+- **本地素材直接协作**：绑定任意本地文件夹，直接预览视频、图片与文档；在对话中支持 `@` 引用素材、账号与知识文档，也支持直接拖拽或粘贴本地文件与文件夹。
+- **多 Agent 自由切换**：在同一个对话界面中自由切换内置模型与本机已安装的 AI 助手（Claude Code、Codex、Antigravity、Gemini CLI），支持按任务选择合适的模型与思考深度。
+- **内置 20+ 社媒运营技能**：输入 `/` 即可调用专业运营流程，涵盖账号诊断（`/account_analyze`）、竞品对标（`/benchmark`）、短视频脚本（`/reels_scripting`）、多平台适配（`/platform_adapter`）、图文轮播（`/carousel`）、发布检查（`/publishing`）等。
+- **人工确认再发布**：所有外发与评论回复都会先生成「待签核卡片」，你可以直接核对或修改标题、正文、封面和发布时间，只有点击确认后才会真正发出。
+- **定时任务自动化**：支持配置周期性 AI 任务（如每日热点监测、定时内容草稿、数据巡检），运行结果自动通知并沉淀为历史记录。
+- **一站式运营工作台**：集成了多品牌空间管理、社媒账号管理、发布日历、资产库、数据看板与工作区设置，无需在多个工具间来回切换。
 
 ## 下载安装
 
-访问官方下载页 **[download.solomcn.com](https://download.solomcn.com)**（自动识别当前系统），或直接前往 GitHub [Releases](../../releases) 页面下载对应平台的安装包：
+前往 **[download.solomcn.com](https://download.solomcn.com)** 自动匹配你的系统下载，或直接从 [GitHub Releases](https://github.com/oversea-mcn/x-lumi-agent-desktop/releases) 获取安装包：
 
-| 平台                  | 文件                                          | 说明              |
-| --------------------- | --------------------------------------------- | ----------------- |
-| macOS (Apple Silicon) | `Lumi-Desktop-<version>-mac-arm64.dmg`        | M1 / M2 / M3 / M4 |
-| macOS (Intel)         | `Lumi-Desktop-<version>-mac-x64.dmg`          | Intel Mac         |
-| Windows (64-bit)      | `Lumi-Desktop-<version>-win-x64-setup.exe`    | 安装向导版        |
-| Windows (Portable)    | `Lumi-Desktop-<version>-win-x64-portable.exe` | 免安装绿色版      |
-| Linux (x64)           | `Lumi-Desktop-<version>-linux-x64.AppImage`   | 通用 AppImage     |
+| 平台        | 安装包                                        | 适用设备                           |
+| ----------- | --------------------------------------------- | ---------------------------------- |
+| **macOS**   | `Lumi-Desktop-<version>-mac-arm64.dmg`        | Apple Silicon（M1 / M2 / M3 / M4） |
+| **macOS**   | `Lumi-Desktop-<version>-mac-x64.dmg`          | Intel Mac                          |
+| **Windows** | `Lumi-Desktop-<version>-win-x64-setup.exe`    | Windows 10 / 11（64 位安装版）     |
+| **Windows** | `Lumi-Desktop-<version>-win-x64-portable.exe` | Windows 10 / 11（免安装便携版）    |
+| **Linux**   | `Lumi-Desktop-<version>-linux-x64.AppImage`   | 主流 Linux 发行版（x64）           |
 
-每次发版均附带 `SHA256SUMS.txt` 校验文件，以及供内置自动更新器读取的 `latest.yml` / `latest-mac.yml` / `latest-linux.yml` 与 `.blockmap` 差量包。
+> 应用内置自动更新，检测到新版本后会在侧栏底部提示一键更新。
 
-### 应用内自动更新
+## 快速开始（本地开发）
 
-- 基于 `electron-updater` + GitHub Releases 自动分发，支持后台静默检查（启动后 8 秒与每 4 小时）、后台差量下载，并在左侧栏底部提示「一键重启并更新」（重启前先优雅关闭本机/WSL Daemon，且不会打断正在运行的 Agent 任务）。
-- 左下角个人菜单中可随时点击「检查更新」查看当前版本号与最新版本状态。
-- macOS 开源未签名安装包遇到系统签名限制时，会自动优雅降级为「前往 GitHub 下载」按钮。
+### 环境要求
 
-## 本地开发
+- [Node.js](https://nodejs.org/) >= 22
+- [pnpm](https://pnpm.io/) >= 9
 
-环境要求：**Node.js >= 22**（使用内置 `node:sqlite`）与 **pnpm 10+**。
+### 启动项目
 
 ```bash
+# 克隆仓库
+git clone https://github.com/oversea-mcn/x-lumi-agent-desktop.git
+cd x-lumi-agent-desktop
+
+# 安装依赖
 pnpm install
-pnpm dev:all          # 同时启动本机 Daemon (18700) 与 Electron 桌面端
+
+# 同时启动后台服务与 Electron 桌面端
+pnpm dev:all
 ```
 
-常用验证与打包命令：
+### 常用命令
 
 ```bash
-pnpm lint             # Biome 代码规范与格式化检查
+pnpm lint             # 代码规范检查（Biome）
+pnpm format           # 自动格式化代码
 pnpm typecheck        # 全仓 TypeScript 类型检查
-pnpm test             # Vitest 单元测试
-pnpm build            # 构建单文件 Daemon bundle + Electron 渲染与主进程
-pnpm package:dir      # 本地试打未压缩目录包（验证打包配置）
-pnpm package:mac      # 打包 macOS DMG / ZIP（需在 macOS 上运行）
-pnpm package:win      # 打包 Windows NSIS / Portable
-pnpm package:linux    # 打包 Linux AppImage
+pnpm test             # 运行单元测试（Vitest）
+pnpm build            # 构建后台服务与桌面端
+pnpm package:mac      # 打包 macOS 安装包
+pnpm package:win      # 打包 Windows 安装包
+pnpm package:linux    # 打包 Linux 安装包
 ```
 
-## 发版与打 Tag 流程
-
-项目已配置 GitHub Actions 自动发版（[`.github/workflows/release.yml`](.github/workflows/release.yml)）：
-
-```bash
-# 1. 更新版本号并自动打 annotated tag（支持预览：pnpm release 0.1.0 --dry-run）
-pnpm release 0.1.0
-
-# 2. 推送提交与 Tag 到 GitHub，自动触发三平台打包与 Release 发布
-git push origin main --follow-tags
-```
-
-- 正式版本：`v0.1.0` → 发布正式 Release
-- 预发布版本：`v0.2.0-beta.1` → 自动标记为 Pre-release
-- 也可在 GitHub Actions 页面手动触发 `Release` 工作流，直接从工作流 Artifacts 下载构建产物。
-
-### 可选代码签名 Secrets（仓库 Settings → Secrets）
-
-未配置签名凭据时，流水线仍会正常构建未签名安装包；配置后将自动启用正式签名与公证：
-
-- macOS：`CSC_LINK`、`CSC_KEY_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`
-- Windows：`WIN_CSC_LINK`、`WIN_CSC_KEY_PASSWORD`
-
-## 架构概览
+## 项目结构
 
 ```text
 apps/
-  desktop/          # Electron 主进程、Preload、React 19 + Tailwind v4 渲染进程
-  daemon/           # 本机 Hono + node:sqlite 后台服务（发版时由 esbuild 打为单文件内置）
-  website/          # 官方下载页（download.solomcn.com，经 GitHub Pages 自动部署）
+  desktop/          # Electron 桌面端（主进程、Preload 与 React 界面）
+  daemon/           # 本地后台服务（会话、任务调度、媒体与代理接口）
+  website/          # 官方下载页
 packages/
-  shared/           # 共享协议、Zod schema 与事件类型
-  db/               # SQLite 持久化层
-  approvals/        # 发布签核状态机（乐观锁、禁止自动重试）
-  engine-core/      # Agent 引擎抽象
-  engine-pi/        # Pi SDK 引擎
-  engine-acp/       # 持久化 ACP CLI 引擎（Antigravity / Claude / Codex / Gemini）
-  sandbox/          # 路径白名单与沙箱工具
-  tools-lumi/       # 合规体检、平台能力与内置运营技能加载器
-  tools-media/      # 本机素材扫描与 FFmpeg/ffprobe 媒体处理
-resources/skills/   # 内置海外社媒运营技能手册
+  shared/           # 通用类型定义与事件协议
+  db/               # 本地 SQLite 数据存储
+  approvals/        # 发布签核状态机
+  engine-core/      # Agent 运行时统一接口
+  engine-pi/        # 内置模型运行时
+  engine-acp/       # 外部本机 CLI 运行时适配
+  sandbox/          # 文件访问与命令安全边界
+  tools-lumi/       # 平台规范、合规校验与运营技能加载
+  tools-media/      # 本地媒体扫描与视频处理工具
+resources/
+  skills/           # 内置社媒运营技能手册
 ```
+
+## 参与贡献
+
+欢迎通过 Issue 反馈问题或提交 Pull Request 一起改进 Lumi Desktop。提交代码前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 安全与隐私
+
+- API Key 与账号凭据均通过系统级加密存储保管，不会明文写入工作区或传递给子进程。
+- 如发现安全漏洞，请遵循 [SECURITY.md](SECURITY.md) 中的方式负责任地报告。
 
 ## 开源协议
 
-基于 [MIT License](LICENSE) 开源。贡献指南请见 [CONTRIBUTING.md](CONTRIBUTING.md)，安全漏洞请遵循 [SECURITY.md](SECURITY.md) 上报。
+本项目基于 [MIT License](LICENSE) 开源。

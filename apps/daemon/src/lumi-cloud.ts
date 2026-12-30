@@ -40,17 +40,62 @@ export class LumiCloudAccountStore {
   private connections: LumiCloudConnection[] = [];
   private syncedAt: number | null = null;
   private syncError: string | null = null;
-  private cloudMcpSupportCache: {
-    siteOrigin: string;
-    supported: boolean;
-    checkedAt: number;
-  } | null = null;
+  private cloudMcpSupportCache = new Map<
+    string,
+    {
+      siteOrigin: string;
+      supported: boolean;
+      checkedAt: number;
+    }
+  >();
+  private cloudMcpCapsCache = new Map<
+    string,
+    {
+      at: number;
+      data: {
+        cloudMcpSupported: boolean;
+        hasMetaAds: boolean;
+        hasTiktokAds: boolean;
+        customSlugs: string[];
+        customProxyWorkspaceId?: string;
+      };
+    }
+  >();
+  private workspaceKnowledgeCache = new Map<
+    string,
+    {
+      at: number;
+      data: Array<{
+        filename: string;
+        area: string;
+        title: string;
+        summary: string;
+        content: string;
+      }>;
+    }
+  >();
+  private workspaceConnectionsCache = new Map<
+    string,
+    {
+      at: number;
+      data: Array<{
+        connectionId: string;
+        platform: string;
+        username: string;
+        displayName: string;
+        disabled?: boolean;
+      }>;
+    }
+  >();
 
   setSession(siteOrigin: string, cookieHeader: string): void {
     this.siteOrigin = siteOrigin.replace(/\/$/, "");
     this.cookieHeader = cookieHeader.trim() || null;
     this.syncError = null;
-    this.cloudMcpSupportCache = null;
+    this.cloudMcpSupportCache.clear();
+    this.cloudMcpCapsCache.clear();
+    this.workspaceKnowledgeCache.clear();
+    this.workspaceConnectionsCache.clear();
   }
 
   clearSession(): void {
@@ -60,7 +105,10 @@ export class LumiCloudAccountStore {
     this.connections = [];
     this.syncedAt = null;
     this.syncError = null;
-    this.cloudMcpSupportCache = null;
+    this.cloudMcpSupportCache.clear();
+    this.cloudMcpCapsCache.clear();
+    this.workspaceKnowledgeCache.clear();
+    this.workspaceConnectionsCache.clear();
   }
 
   isSignedIn(): boolean {
@@ -123,7 +171,12 @@ export class LumiCloudAccountStore {
     if (input.extraHeaders) {
       for (const [k, v] of Object.entries(input.extraHeaders)) {
         const low = k.toLowerCase();
-        if (low === "mcp-session-id" || low === "last-event-id" || low === "accept") {
+        if (
+          low === "mcp-session-id" ||
+          low === "last-event-id" ||
+          low === "accept" ||
+          low === "mcp-protocol-version"
+        ) {
           headers[low] = v;
         }
       }
@@ -163,6 +216,127 @@ export class LumiCloudAccountStore {
     }
   }
 
+  /**
+   * 零缓冲流式透传（专供 Streamable HTTP MCP：`text/event-stream` 与 `application/json` 共存）。
+   * 绝不调用 `arrayBuffer()` 阻塞长连接 SSE，避免 `agy acp` / `claude` / `codex` 握手 `session/new` 死锁 60s。
+   */
+  async proxyStream(input: {
+    method: string;
+    apiPath: string;
+    queryString?: string;
+    body?: ArrayBuffer | null;
+    contentType?: string | null;
+    extraHeaders?: Record<string, string>;
+    signal?: AbortSignal;
+  }): Promise<{
+    status: number;
+    contentType: string;
+    bodyStream: ReadableStream<Uint8Array> | null;
+    mcpSessionId?: string | null;
+  }> {
+    if (!this.cookieHeader) {
+      const errBytes = new TextEncoder().encode(JSON.stringify({ error: "请先登录 Lumi 账号" }));
+      return {
+        status: 401,
+        contentType: "application/json; charset=utf-8",
+        bodyStream: new ReadableStream({
+          start(controller) {
+            controller.enqueue(errBytes);
+            controller.close();
+          },
+        }),
+      };
+    }
+
+    const cleanPath = input.apiPath.replace(/^\/+/, "");
+    if (!cleanPath || cleanPath.includes("..")) {
+      const errBytes = new TextEncoder().encode(JSON.stringify({ error: "非法请求路径" }));
+      return {
+        status: 400,
+        contentType: "application/json; charset=utf-8",
+        bodyStream: new ReadableStream({
+          start(controller) {
+            controller.enqueue(errBytes);
+            controller.close();
+          },
+        }),
+      };
+    }
+
+    const headers: Record<string, string> = {
+      cookie: this.cookieHeader,
+      origin: this.siteOrigin,
+      accept: input.extraHeaders?.accept ?? "application/json, text/event-stream",
+    };
+    if (input.contentType) {
+      headers["content-type"] = input.contentType;
+    }
+    if (input.extraHeaders) {
+      for (const [k, v] of Object.entries(input.extraHeaders)) {
+        const low = k.toLowerCase();
+        if (
+          low === "mcp-session-id" ||
+          low === "last-event-id" ||
+          low === "accept" ||
+          low === "mcp-protocol-version"
+        ) {
+          headers[low] = v;
+        }
+      }
+    }
+
+    const method = input.method.toUpperCase();
+    const hasBody =
+      method !== "GET" && method !== "HEAD" && input.body && input.body.byteLength > 0;
+    const qs = input.queryString ?? "";
+    const targetUrl = `${this.siteOrigin}/api/${cleanPath}${qs}`;
+
+    const connectAbort = new AbortController();
+    const connectTimer = setTimeout(
+      () => connectAbort.abort(new Error("MCP 上游响应超时")),
+      25_000,
+    );
+    const onClientAbort = () => connectAbort.abort(input.signal?.reason);
+    input.signal?.addEventListener("abort", onClientAbort, { once: true });
+
+    try {
+      const upstream = await fetch(targetUrl, {
+        method,
+        headers,
+        body: hasBody ? input.body : undefined,
+        signal: connectAbort.signal,
+      });
+      clearTimeout(connectTimer);
+      if (upstream.status === 401) {
+        this.syncError = "登录态已过期，请重新登录";
+      }
+      const contentType = upstream.headers.get("content-type") ?? "application/json; charset=utf-8";
+      return {
+        status: upstream.status,
+        contentType,
+        bodyStream: upstream.body,
+        mcpSessionId: upstream.headers.get("mcp-session-id"),
+      };
+    } catch (err) {
+      clearTimeout(connectTimer);
+      input.signal?.removeEventListener("abort", onClientAbort);
+      const msg = err instanceof Error ? err.message : String(err);
+      const errBytes = new TextEncoder().encode(
+        JSON.stringify({ error: `云端 MCP 请求失败：${msg}` }),
+      );
+      return {
+        status: 502,
+        contentType: "application/json; charset=utf-8",
+        bodyStream: new ReadableStream({
+          start(controller) {
+            controller.enqueue(errBytes);
+            controller.close();
+          },
+        }),
+      };
+    }
+  }
+
   private async fetchJson(path: string): Promise<{ ok: boolean; status: number; data: unknown }> {
     if (!this.cookieHeader) {
       return { ok: false, status: 401, data: { error: "尚未登录" } };
@@ -183,7 +357,10 @@ export class LumiCloudAccountStore {
     return { ok: res.ok, status: res.status, data };
   }
 
-  async fetchWorkspaceKnowledge(wsId: string): Promise<
+  async fetchWorkspaceKnowledge(
+    wsId: string,
+    opts?: { forceRefresh?: boolean },
+  ): Promise<
     Array<{
       filename: string;
       area: string;
@@ -193,12 +370,16 @@ export class LumiCloudAccountStore {
     }>
   > {
     if (!this.cookieHeader || !wsId) return [];
+    const cached = this.workspaceKnowledgeCache.get(wsId);
+    if (!opts?.forceRefresh && cached && Date.now() - cached.at < 60_000) {
+      return cached.data;
+    }
     try {
       const res = await this.fetchJson(`/api/workspaces/${encodeURIComponent(wsId)}/knowledge`);
-      if (!res.ok || typeof res.data !== "object" || res.data === null) return [];
+      if (!res.ok || typeof res.data !== "object" || res.data === null) return cached?.data ?? [];
       const docs = (res.data as { docs?: unknown[] }).docs;
       if (!Array.isArray(docs)) return [];
-      return docs
+      const items = docs
         .filter((d): d is Record<string, unknown> => typeof d === "object" && d !== null)
         .map((d) => ({
           filename: String(d.filename ?? ""),
@@ -208,12 +389,17 @@ export class LumiCloudAccountStore {
           content: String(d.content ?? ""),
         }))
         .filter((d) => Boolean(d.filename));
+      this.workspaceKnowledgeCache.set(wsId, { at: Date.now(), data: items });
+      return items;
     } catch {
-      return [];
+      return cached?.data ?? [];
     }
   }
 
-  async fetchWorkspaceConnections(wsId: string): Promise<
+  async fetchWorkspaceConnections(
+    wsId: string,
+    opts?: { forceRefresh?: boolean },
+  ): Promise<
     Array<{
       connectionId: string;
       platform: string;
@@ -223,12 +409,16 @@ export class LumiCloudAccountStore {
     }>
   > {
     if (!this.cookieHeader || !wsId) return [];
+    const cached = this.workspaceConnectionsCache.get(wsId);
+    if (!opts?.forceRefresh && cached && Date.now() - cached.at < 60_000) {
+      return cached.data;
+    }
     try {
       const res = await this.fetchJson(`/api/workspaces/${encodeURIComponent(wsId)}/connections`);
-      if (!res.ok || typeof res.data !== "object" || res.data === null) return [];
+      if (!res.ok || typeof res.data !== "object" || res.data === null) return cached?.data ?? [];
       const list = (res.data as { connections?: unknown[] }).connections;
       if (!Array.isArray(list)) return [];
-      return list
+      const items = list
         .filter((c): c is Record<string, unknown> => typeof c === "object" && c !== null)
         .map((c) => ({
           connectionId: String(c.connectionId ?? c.id ?? ""),
@@ -238,24 +428,23 @@ export class LumiCloudAccountStore {
           disabled: Boolean(c.disabled),
         }))
         .filter((c) => Boolean(c.connectionId));
+      this.workspaceConnectionsCache.set(wsId, { at: Date.now(), data: items });
+      return items;
     } catch {
-      return [];
+      return cached?.data ?? [];
     }
   }
 
   /**
-   * 探测当前云端环境是否已部署桌面端云端 MCP 代理（如 staging 已上线，线上主站发版前可能回 404/503）。
-   * 未部署时自动跳过挂载云端 MCP，避免外部 CLI / ACP 初始化因 404 MCP 报错或卡死。
+   * 探测当前云端环境对指定工作区是否可用云端 MCP 代理（按 wsId 分别缓存，
+   * 避免本机独占工作区返回 404 时污染其他真实云端工作区的缓存）。
    */
   async isCloudMcpSupported(wsId: string): Promise<boolean> {
     if (!this.cookieHeader || !wsId) return false;
     const now = Date.now();
-    if (
-      this.cloudMcpSupportCache &&
-      this.cloudMcpSupportCache.siteOrigin === this.siteOrigin &&
-      now - this.cloudMcpSupportCache.checkedAt < 5 * 60_000
-    ) {
-      return this.cloudMcpSupportCache.supported;
+    const cached = this.cloudMcpSupportCache.get(wsId);
+    if (cached && cached.siteOrigin === this.siteOrigin && now - cached.checkedAt < 5 * 60_000) {
+      return cached.supported;
     }
     try {
       const res = await fetch(
@@ -273,10 +462,18 @@ export class LumiCloudAccountStore {
         },
       );
       const supported = res.status !== 404 && res.status !== 405 && res.status !== 503;
-      this.cloudMcpSupportCache = { siteOrigin: this.siteOrigin, supported, checkedAt: now };
+      this.cloudMcpSupportCache.set(wsId, {
+        siteOrigin: this.siteOrigin,
+        supported,
+        checkedAt: now,
+      });
       return supported;
     } catch {
-      this.cloudMcpSupportCache = { siteOrigin: this.siteOrigin, supported: false, checkedAt: now };
+      this.cloudMcpSupportCache.set(wsId, {
+        siteOrigin: this.siteOrigin,
+        supported: false,
+        checkedAt: now,
+      });
       return false;
     }
   }
@@ -286,22 +483,36 @@ export class LumiCloudAccountStore {
     hasMetaAds: boolean;
     hasTiktokAds: boolean;
     customSlugs: string[];
+    customProxyWorkspaceId?: string;
   }> {
     if (!this.cookieHeader || !wsId) {
       return { cloudMcpSupported: false, hasMetaAds: false, hasTiktokAds: false, customSlugs: [] };
     }
+    const cachedCaps = this.cloudMcpCapsCache.get(wsId);
+    if (cachedCaps && Date.now() - cachedCaps.at < 60_000) {
+      return cachedCaps.data;
+    }
     const cloudMcpSupported = await this.isCloudMcpSupported(wsId);
-    if (!cloudMcpSupported) {
+    // 若当前是仅本机工作区（云端无对应 wsId），仍允许复用租户首个云端空间挂载租户级自定义 MCP（如 LibTV）
+    const fallbackCloudWsId = !cloudMcpSupported ? this.workspaces[0]?.id : undefined;
+    const canMountTenantCustom =
+      cloudMcpSupported ||
+      (fallbackCloudWsId ? await this.isCloudMcpSupported(fallbackCloudWsId) : false);
+    if (!cloudMcpSupported && !canMountTenantCustom) {
       return { cloudMcpSupported: false, hasMetaAds: false, hasTiktokAds: false, customSlugs: [] };
     }
     try {
       const [adsRes, mcpRes] = await Promise.all([
-        this.fetchJson(`/api/workspaces/${encodeURIComponent(wsId)}/ads/accounts`).catch(() => ({
-          ok: false,
-          status: 0,
-          data: null,
-        })),
-        this.fetchJson(`/api/workspaces/${encodeURIComponent(wsId)}/mcp-servers`).catch(() => ({
+        cloudMcpSupported
+          ? this.fetchJson(`/api/workspaces/${encodeURIComponent(wsId)}/ads/accounts`).catch(
+              () => ({
+                ok: false,
+                status: 0,
+                data: null,
+              }),
+            )
+          : Promise.resolve({ ok: false, status: 0, data: null }),
+        this.fetchJson("/api/tenant/mcp-servers").catch(() => ({
           ok: false,
           status: 0,
           data: null,
@@ -315,6 +526,7 @@ export class LumiCloudAccountStore {
           bound?: unknown[];
           adAccounts?: unknown[];
           accounts?: unknown[];
+          platforms?: Record<string, { status?: string; accounts?: unknown[] }>;
         };
         const list = adsObj.bound ?? adsObj.adAccounts ?? adsObj.accounts ?? [];
         if (Array.isArray(list)) {
@@ -327,25 +539,84 @@ export class LumiCloudAccountStore {
             if (plat === "tiktok") hasTiktokAds = true;
           }
         }
+        if (adsObj.platforms && typeof adsObj.platforms === "object") {
+          for (const [k, v] of Object.entries(adsObj.platforms)) {
+            if (!v || !Array.isArray(v.accounts) || v.accounts.length === 0) continue;
+            const low = k.toLowerCase();
+            if (low === "meta" || low === "facebook") hasMetaAds = true;
+            if (low === "tiktok") hasTiktokAds = true;
+          }
+        }
       }
 
       const customSlugs: string[] = [];
       if (mcpRes.ok && typeof mcpRes.data === "object" && mcpRes.data !== null) {
-        const servers = (mcpRes.data as { servers?: unknown[] }).servers ?? [];
+        const mcpObj = mcpRes.data as { items?: unknown[]; servers?: unknown[] };
+        const servers = mcpObj.items ?? mcpObj.servers ?? [];
         if (Array.isArray(servers)) {
           for (const item of servers) {
             if (!item || typeof item !== "object") continue;
             const rec = item as Record<string, unknown>;
             if (rec.enabled === false) continue;
+            if (rec.authType === "oauth" && rec.oauthStatus && rec.oauthStatus !== "connected") {
+              continue;
+            }
             const slug = typeof rec.slug === "string" ? rec.slug.trim() : "";
-            if (/^[a-z0-9_-]{1,64}$/.test(slug)) customSlugs.push(slug);
+            if (/^[a-z0-9_-]{1,64}$/.test(slug) && !customSlugs.includes(slug)) {
+              customSlugs.push(slug);
+            }
           }
         }
       }
 
-      return { cloudMcpSupported: true, hasMetaAds, hasTiktokAds, customSlugs };
+      const result = {
+        cloudMcpSupported,
+        hasMetaAds,
+        hasTiktokAds,
+        customSlugs,
+        ...(fallbackCloudWsId ? { customProxyWorkspaceId: fallbackCloudWsId } : {}),
+      };
+      this.cloudMcpCapsCache.set(wsId, { at: Date.now(), data: result });
+      return result;
     } catch {
-      return { cloudMcpSupported: true, hasMetaAds: false, hasTiktokAds: false, customSlugs: [] };
+      return {
+        cloudMcpSupported,
+        hasMetaAds: false,
+        hasTiktokAds: false,
+        customSlugs: [],
+        ...(fallbackCloudWsId ? { customProxyWorkspaceId: fallbackCloudWsId } : {}),
+      };
+    }
+  }
+
+  /** 拉取当前工作区可见的租户自定义已启用技能（含正文，用于 /skill 斜杠调用）。 */
+  async fetchWorkspaceCustomSkills(wsId: string): Promise<
+    Array<{
+      slug: string;
+      title: string;
+      description: string;
+      body: string;
+      enabled: boolean;
+    }>
+  > {
+    if (!this.cookieHeader || !wsId) return [];
+    try {
+      const res = await this.fetchJson(`/api/workspaces/${encodeURIComponent(wsId)}/skills`);
+      if (!res.ok || typeof res.data !== "object" || res.data === null) return [];
+      const custom = (res.data as { custom?: unknown[] }).custom;
+      if (!Array.isArray(custom)) return [];
+      return custom
+        .filter((s): s is Record<string, unknown> => typeof s === "object" && s !== null)
+        .map((s) => ({
+          slug: String(s.slug ?? "").trim(),
+          title: String(s.title ?? s.slug ?? "").trim(),
+          description: String(s.description ?? "").trim(),
+          body: String(s.body ?? ""),
+          enabled: s.enabled !== false,
+        }))
+        .filter((s) => Boolean(s.slug) && s.enabled);
+    } catch {
+      return [];
     }
   }
 

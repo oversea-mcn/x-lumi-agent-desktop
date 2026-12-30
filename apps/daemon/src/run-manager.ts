@@ -15,11 +15,13 @@ import {
   listScheduledTasks,
   type StoredRunEvent,
   searchKnowledgeDocs,
+  updateSession,
   updateSessionEngineKind,
   updateSessionExternalId,
 } from "@lumi-desktop/db";
 import type { LumiAgentEngine, McpHttpServerConfig } from "@lumi-desktop/engine-core";
 import {
+  type ApprovalKind,
   type EngineKind,
   type ExecutionTarget,
   type LumiRunEvent,
@@ -28,6 +30,7 @@ import {
 } from "@lumi-desktop/shared";
 import { listBuiltinSkills, loadBuiltinSkill } from "@lumi-desktop/tools-lumi";
 import type { LumiCloudAccountStore } from "./lumi-cloud.ts";
+import { normalizeProposePublishInput } from "./publish-approval-normalizer.ts";
 import type { InMemorySecretStore } from "./secrets.ts";
 
 export type RunEventListener = (stored: StoredRunEvent) => void;
@@ -41,12 +44,31 @@ const DEFAULT_SYSTEM_PROMPT = `你是 Lumi Desktop 的海外社媒 AI 运营助�
 5. 需要定期重复执行的运营工作，可用 create_scheduled_task 帮用户建本地定时任务。
 6. 回复用短句、具体事实、明确下一步，不出现底层技术术语。`;
 
+function isDefaultSessionTitle(title: string): boolean {
+  const t = title.trim();
+  return !t || t === "默认对话" || t === "新对话" || /^对话\s*\d+$/.test(t);
+}
+
+function deriveAutoSessionTitle(prompt: string): string {
+  const lines = prompt
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => Boolean(l) && !/^(引用素材|引用文件|引用目录|目标账号|参考文档)[：:]/.test(l));
+  const first = (lines[0] ?? prompt.trim())
+    .replace(/^\/[a-zA-Z0-9_-]+\s*/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!first) return "新对话";
+  return Array.from(first).slice(0, 28).join("");
+}
+
 export class RunManager {
   private readonly listeners = new Map<string, Set<RunEventListener>>();
   private readonly activeRuns = new Map<
     string,
-    { engine: LumiAgentEngine; abort: AbortController; workspaceId: string }
+    { engine: LumiAgentEngine; abort: AbortController; workspaceId: string; sessionId: string }
   >();
+  private readonly syncedKnowledgeDigest = new Map<string, string>();
 
   constructor(
     private readonly sqlite: DatabaseSync,
@@ -98,10 +120,13 @@ export class RunManager {
             authToken: token,
           });
         }
+      }
+      if (cloudMcpCaps.customSlugs.length > 0) {
+        const customEncWs = encodeURIComponent(cloudMcpCaps.customProxyWorkspaceId ?? workspaceId);
         for (const slug of cloudMcpCaps.customSlugs) {
           mcpServers.push({
             name: `custom-${slug}`,
-            url: `${base}/mcp/cloud/${encWs}/custom/${encodeURIComponent(slug)}`,
+            url: `${base}/mcp/cloud/${customEncWs}/custom/${encodeURIComponent(slug)}`,
             authToken: token,
           });
         }
@@ -125,6 +150,32 @@ export class RunManager {
     };
   }
 
+  getActiveRunIdForSession(sessionId: string): string | null {
+    for (const [runId, meta] of this.activeRuns.entries()) {
+      if (meta.sessionId === sessionId) return runId;
+    }
+    return null;
+  }
+
+  notifyApprovalCreated(input: {
+    sessionId: string;
+    runId?: string | null;
+    approvalId: string;
+    kind: ApprovalKind;
+    summary: string;
+  }): void {
+    const runId = input.runId ?? this.getActiveRunIdForSession(input.sessionId);
+    if (!runId || !this.activeRuns.has(runId)) return;
+    this.emit({
+      type: "approval_created",
+      runId,
+      approvalId: input.approvalId,
+      kind: input.kind,
+      summary: input.summary,
+      at: Date.now(),
+    });
+  }
+
   private emit(event: LumiRunEvent): StoredRunEvent {
     const stored = appendRunEvent(this.sqlite, event);
     const set = this.listeners.get(event.runId);
@@ -141,8 +192,10 @@ export class RunManager {
     prompt: string;
     engineOverride?: EngineKind;
     modelOverride?: ModelConfig;
+    externalModelId?: string | null;
     executionTarget?: ExecutionTarget;
     wslDistro?: string;
+    isTaskRun?: boolean;
     onSettled?: (result: { status: string; assistantText: string; errorMessage?: string }) => void;
   }): { runId: string } {
     const session = getSession(this.sqlite, input.sessionId);
@@ -174,6 +227,20 @@ export class RunManager {
         createdAt: m.createdAt,
       }));
 
+    // 首轮普通对话自动按首句生成会话标题；用户追问定时任务会话时自动提升为普通对话
+    if (!input.isTaskRun) {
+      const sessionPatch: { title?: string; kind?: "chat" | "task" } = {};
+      if (history.length === 0 && isDefaultSessionTitle(session.title)) {
+        sessionPatch.title = deriveAutoSessionTitle(input.prompt);
+      }
+      if (session.kind === "task") {
+        sessionPatch.kind = "chat";
+      }
+      if (Object.keys(sessionPatch).length > 0) {
+        updateSession(this.sqlite, session.id, sessionPatch);
+      }
+    }
+
     appendMessage(this.sqlite, {
       sessionId: session.id,
       runId,
@@ -190,26 +257,27 @@ export class RunManager {
     });
 
     const abort = new AbortController();
-    this.activeRuns.set(runId, { engine, abort, workspaceId: workspace.id });
+    this.activeRuns.set(runId, { engine, abort, workspaceId: workspace.id, sessionId: session.id });
 
     const model = input.modelOverride ?? workspace.defaultModel;
 
-    // 如果用户以 `/skill_name ...` 开头，自动加载该技能手册拼入本回合指引
-    let skillInjectSection = "";
-    const slashMatch = /^\/([a-zA-Z0-9_-]+)/.exec(input.prompt.trim());
-    if (slashMatch?.[1]) {
-      const loaded = loadBuiltinSkill(slashMatch[1]);
-      if (loaded) {
-        skillInjectSection = `\n\n## 当前用户已激活运营技能：/${loaded.meta.name}\n${loaded.content.slice(0, 12_000)}`;
-      }
-    }
-
-    const availableSkillsLine = listBuiltinSkills()
-      .map((s) => s.name)
-      .join(", ");
-
     void (async () => {
       try {
+        // 如果用户以 `/skill_name` 开头（严格边界，避免误伤 /usr/local/bin 路径），自动加载内置或云端自定义技能
+        let skillInjectSection = "";
+        const slashMatch = /^\/([a-zA-Z0-9_-]+)(?=\s|$)/.exec(input.prompt.trim());
+        const requestedSkillSlug = slashMatch?.[1] ?? null;
+        if (requestedSkillSlug) {
+          const loaded = loadBuiltinSkill(requestedSkillSlug);
+          if (loaded) {
+            skillInjectSection = `\n\n## 当前用户已激活运营技能：/${loaded.meta.name}\n${loaded.content.slice(0, 12_000)}`;
+          }
+        }
+
+        const availableSkillsLine = listBuiltinSkills()
+          .map((s) => s.name)
+          .join(", ");
+
         // 复用 Lumi 云端品牌知识库与社媒账号：同步只读镜像到工作区 .lumi/knowledge/ 并注入上下文
         let cloudContextSection = "";
         let cloudKnowledgeDocs: Array<{
@@ -219,7 +287,7 @@ export class RunManager {
           summary: string;
           content: string;
         }> = [];
-        const [mcpServers, cloudData] = await Promise.all([
+        const [mcpServers, cloudData, customSkills] = await Promise.all([
           this.resolveSessionMcpServers(workspace.id, session.id),
           this.lumiCloud?.isSignedIn()
             ? Promise.all([
@@ -227,23 +295,39 @@ export class RunManager {
                 this.lumiCloud.fetchWorkspaceConnections(workspace.id),
               ])
             : Promise.resolve(null),
+          requestedSkillSlug && !skillInjectSection && this.lumiCloud?.isSignedIn()
+            ? this.lumiCloud.fetchWorkspaceCustomSkills(workspace.id)
+            : Promise.resolve([]),
         ]);
+
+        if (requestedSkillSlug && !skillInjectSection && customSkills.length > 0) {
+          const matchedCustom = customSkills.find(
+            (s) => s.slug.toLowerCase() === requestedSkillSlug.toLowerCase(),
+          );
+          if (matchedCustom) {
+            skillInjectSection = `\n\n## 当前用户已激活租户自定义技能：/${matchedCustom.slug}（${matchedCustom.title}）\n${matchedCustom.body.slice(0, 12_000)}`;
+          }
+        }
 
         if (cloudData) {
           const [kbDocs, conns] = cloudData;
           cloudKnowledgeDocs = kbDocs;
           if (kbDocs.length > 0) {
-            try {
-              const kbDir = join(workspace.rootDir, ".lumi", "knowledge");
-              mkdirSync(kbDir, { recursive: true });
-              for (const doc of kbDocs) {
-                const safeName = basename(doc.filename).replace(/[^a-zA-Z0-9._-]/g, "_");
-                if (safeName) {
-                  writeFileSync(join(kbDir, safeName), doc.content, "utf-8");
+            const digest = kbDocs.map((d) => `${d.filename}:${d.content.length}`).join("|");
+            if (this.syncedKnowledgeDigest.get(workspace.id) !== digest) {
+              try {
+                const kbDir = join(workspace.rootDir, ".lumi", "knowledge");
+                mkdirSync(kbDir, { recursive: true });
+                for (const doc of kbDocs) {
+                  const safeName = basename(doc.filename).replace(/[^a-zA-Z0-9._-]/g, "_");
+                  if (safeName) {
+                    writeFileSync(join(kbDir, safeName), doc.content, "utf-8");
+                  }
                 }
+                this.syncedKnowledgeDigest.set(workspace.id, digest);
+              } catch {
+                // 目录不可写时不阻塞回合
               }
-            } catch {
-              // 目录不可写时不阻塞回合
             }
             const kbSummaryLines = kbDocs
               .slice(0, 12)
@@ -272,6 +356,18 @@ export class RunManager {
           status: "running" | "ok" | "error";
           summary?: string;
         }> = [];
+
+        // 若本次回合为外部运行时显式指定了模型（如定时任务或全局默认配置），在 runTurn 前写入 desiredConfig
+        if (
+          engineKind !== "pi" &&
+          input.externalModelId &&
+          input.externalModelId !== "default" &&
+          engine.setSessionConfig
+        ) {
+          await engine
+            .setSessionConfig(session.id, workspace.rootDir, { model: input.externalModelId })
+            .catch(() => undefined);
+        }
 
         const result = await engine.runTurn({
           runId,
@@ -345,6 +441,11 @@ export class RunManager {
           approvals: {
             createPublishApproval: async (prop) => {
               const approvalId = makeId("apr");
+              const normalized = await normalizeProposePublishInput({
+                rawArgs: prop.payload as unknown as Record<string, unknown>,
+                workspace,
+                lumiCloud: this.lumiCloud,
+              });
               const card = createApproval(this.sqlite, {
                 id: approvalId,
                 workspaceId: prop.workspaceId,
@@ -352,8 +453,8 @@ export class RunManager {
                 runId: prop.runId,
                 kind: "social_publish",
                 idempotencyKey: `pub_${approvalId}`,
-                summary: prop.summary,
-                frozenPayload: prop.payload,
+                summary: normalized.ok ? normalized.summary : prop.summary,
+                frozenPayload: normalized.ok ? normalized.payload : prop.payload,
               });
               return {
                 approvalId: card.id,

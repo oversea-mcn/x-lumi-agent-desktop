@@ -18,12 +18,15 @@ describe("tools-media", () => {
     }
   });
 
-  it("classifies video/image/audio/subtitle extensions", () => {
+  it("classifies video/image/audio/subtitle/document extensions", () => {
     expect(classifyMediaExt("clip.MOV")).toBe("video");
     expect(classifyMediaExt("cover.webp")).toBe("image");
     expect(classifyMediaExt("voice.m4a")).toBe("audio");
     expect(classifyMediaExt("en.srt")).toBe("subtitle");
-    expect(classifyMediaExt("notes.txt")).toBeNull();
+    expect(classifyMediaExt("notes.txt")).toBe("document");
+    expect(classifyMediaExt("report.pdf")).toBe("document");
+    expect(classifyMediaExt("slides.html")).toBe("document");
+    expect(classifyMediaExt("binary.exe")).toBeNull();
   });
 
   it("selects best hardware encoder for Windows and macOS", () => {
@@ -44,15 +47,16 @@ describe("tools-media", () => {
     expect(typeof bundled.ffprobePath === "string" || bundled.ffprobePath === null).toBe(true);
   });
 
-  it("scans workspace media files while skipping hidden files", () => {
+  it("scans workspace media and document files while skipping hidden and unsupported files", () => {
     const dir = mkdtempSync(join(tmpdir(), "lumi-media-"));
     temps.push(dir);
     writeFileSync(join(dir, "demo.mp4"), "fake-mp4");
     writeFileSync(join(dir, "thumb.png"), "fake-png");
     writeFileSync(join(dir, ".hidden.mp4"), "skip");
-    writeFileSync(join(dir, "README.md"), "skip");
+    writeFileSync(join(dir, "README.md"), "# doc");
+    writeFileSync(join(dir, "ignore.bin"), "skip");
 
     const items = scanLocalMediaDir(dir);
-    expect(items.map((i) => i.name).sort()).toEqual(["demo.mp4", "thumb.png"]);
+    expect(items.map((i) => i.name).sort()).toEqual(["README.md", "demo.mp4", "thumb.png"]);
   });
 });

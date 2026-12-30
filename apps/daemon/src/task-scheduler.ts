@@ -1,18 +1,22 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
+  createLocalNotification,
   createLocalTaskRun,
   createSession,
+  getAppSetting,
   getLocalTask,
   getLocalTaskRun,
+  getWorkspace,
   type LocalTaskRecord,
   type LocalTaskRunRecord,
+  listApprovalsByRun,
   listDueLocalTasks,
   listSessions,
   recoverStaleLocalTaskRuns,
   updateLocalTask,
   updateLocalTaskRun,
 } from "@lumi-desktop/db";
-import { makeId } from "@lumi-desktop/shared";
+import { type EngineKind, makeId } from "@lumi-desktop/shared";
 import {
   computeNextRunTimestamps,
   formatLocalScheduleLabel,
@@ -136,6 +140,8 @@ export function toTaskItemDto(rec: LocalTaskRecord, isCurrentlyRunning = false) 
     sessionMode: rec.sessionMode === "shared" ? ("thread" as const) : ("isolated" as const),
     overlapPolicy: rec.overlapPolicy === "allow" ? ("queue" as const) : ("skip" as const),
     deliveryPolicy,
+    engineKind: (rec.engineKind as EngineKind | null) ?? null,
+    modelId: rec.modelId ?? null,
     checkpoint: rec.lastSummary
       ? {
           summary: rec.lastSummary,
@@ -161,20 +167,33 @@ export function toTaskItemDto(rec: LocalTaskRecord, isCurrentlyRunning = false) 
   };
 }
 
-export function toTaskRunItemDto(run: LocalTaskRunRecord) {
+export function toTaskRunItemDto(run: LocalTaskRunRecord, sqlite?: DatabaseSync) {
+  let artifacts: {
+    approvalIds: string[];
+    pendingApprovalCount: number;
+  } | null = null;
+  if (sqlite && run.agentRunId) {
+    const aprs = listApprovalsByRun(sqlite, run.agentRunId);
+    if (aprs.length > 0) {
+      artifacts = {
+        approvalIds: aprs.map((a) => a.id),
+        pendingApprovalCount: aprs.filter((a) => a.status === "pending").length,
+      };
+    }
+  }
   return {
     id: run.id,
     tenantId: "local",
     workspaceId: run.workspaceId,
     taskId: run.taskId,
-    triggerSource: run.triggerSource,
+    triggerSource: run.triggerSource === "schedule" ? "cron" : run.triggerSource,
     scheduledFor: isoOrNull(run.scheduledFor),
     status: run.status,
     conversationId: run.sessionId,
     agentRunId: run.agentRunId,
     zeroToken: false,
     summary: run.summary,
-    artifacts: null,
+    artifacts,
     durationMs: run.durationMs,
     error: run.error,
     startedAt: new Date(run.startedAt).toISOString(),
@@ -184,16 +203,9 @@ export function toTaskRunItemDto(run: LocalTaskRunRecord) {
   };
 }
 
-/**
- * 100% 本地定时任务调度器（常驻 Daemon 后台，默认每 15 秒扫描一次到期任务）：
- * - 全量数据存本机 SQLite（`scheduled_tasks` + `scheduled_task_runs`），不依赖任何云端任务接口；
- * - 支持 cron / interval / once 与中文自然语言调度；
- * - 到期或手动触发时，在本地工作区拉起当前配置的本机 Agent 引擎（Pi / Claude Code / Codex / Antigravity）执行；
- * - 遵守安全铁律：绝不自动重试外发，任务中触发外发仍强制人工签核。
- */
 export class LocalTaskScheduler {
   private timer: NodeJS.Timeout | null = null;
-  private readonly runningTasks = new Set<string>();
+  private readonly runningTasks = new Map<string, string>();
 
   constructor(
     private readonly sqlite: DatabaseSync,
@@ -204,6 +216,13 @@ export class LocalTaskScheduler {
 
   isRunning(taskId: string): boolean {
     return this.runningTasks.has(taskId);
+  }
+
+  async cancelRunningTask(taskId: string): Promise<boolean> {
+    const activeRunId = this.runningTasks.get(taskId);
+    if (!activeRunId) return false;
+    this.runningTasks.delete(taskId);
+    return this.runManager.cancel(activeRunId);
   }
 
   start(pollIntervalMs = 15_000): void {
@@ -224,7 +243,7 @@ export class LocalTaskScheduler {
     const due = listDueLocalTasks(this.sqlite, Date.now());
     for (const task of due) {
       if (this.runningTasks.has(task.id)) continue;
-      this.triggerTaskDetailed(task.id, "schedule");
+      this.triggerTaskDetailed(task.id, "cron");
     }
   }
 
@@ -241,7 +260,7 @@ export class LocalTaskScheduler {
 
   triggerTaskDetailed(
     taskId: string,
-    triggerSource: "schedule" | "manual" | "retry",
+    triggerSource: "cron" | "schedule" | "manual" | "retry",
   ): {
     executed: boolean;
     reason: string | null;
@@ -261,6 +280,20 @@ export class LocalTaskScheduler {
     const dt = new Date(now);
     const stamp = `${p2(dt.getMonth() + 1)}/${p2(dt.getDate())} ${p2(dt.getHours())}:${p2(dt.getMinutes())}`;
 
+    const ws = getWorkspace(this.sqlite, task.workspaceId);
+    const defaultRuntime = getAppSetting<{ engineKind?: EngineKind; modelId?: string | null }>(
+      this.sqlite,
+      "default_runtime",
+    );
+    const resolvedEngine: EngineKind =
+      (task.engineKind as EngineKind | null) ??
+      defaultRuntime?.engineKind ??
+      ws?.defaultEngine ??
+      "pi";
+    const resolvedModelId: string | null =
+      task.modelId ??
+      (defaultRuntime?.engineKind === resolvedEngine ? (defaultRuntime.modelId ?? null) : null);
+
     let targetSessionId: string;
     if (task.sessionMode === "shared") {
       const existingSessions = listSessions(this.sqlite, task.workspaceId);
@@ -274,6 +307,8 @@ export class LocalTaskScheduler {
           id: makeId("ses"),
           workspaceId: task.workspaceId,
           title: `定时任务 · ${task.name}`,
+          engineKind: resolvedEngine,
+          kind: "task",
         });
         targetSessionId = created.id;
       }
@@ -282,23 +317,33 @@ export class LocalTaskScheduler {
         id: makeId("ses"),
         workspaceId: task.workspaceId,
         title: `定时 · ${task.name} (${stamp})`,
+        engineKind: resolvedEngine,
+        kind: "task",
       });
       targetSessionId = created.id;
     }
 
     const taskRunId = makeId("trun");
     const schedule = parseStoredSchedule(task);
-    this.runningTasks.add(task.id);
 
     const { runId: agentRunId } = this.runManager.startTurn({
       sessionId: targetSessionId,
       prompt: task.prompt,
+      engineOverride: resolvedEngine,
+      ...(resolvedEngine === "pi" && resolvedModelId && ws
+        ? { modelOverride: { ...ws.defaultModel, modelId: resolvedModelId } }
+        : {}),
+      ...(resolvedEngine !== "pi" && resolvedModelId ? { externalModelId: resolvedModelId } : {}),
+      isTaskRun: true,
       onSettled: (res) => {
         this.runningTasks.delete(task.id);
         const settledAt = Date.now();
         const durationMs = Math.max(0, settledAt - now);
-        const runStatus =
-          res.status === "completed"
+        const isNoAction =
+          res.status === "completed" && (res.assistantText || "").includes("[[NO_ACTION]]");
+        const runStatus = isNoAction
+          ? "skipped"
+          : res.status === "completed"
             ? "succeeded"
             : res.status === "cancelled"
               ? "canceled"
@@ -313,6 +358,43 @@ export class LocalTaskScheduler {
           durationMs,
           finishedAt: settledAt,
         });
+
+        // 写入本地通知（遵循 deliveryPolicy：action_needed 时静默跳过 [[NO_ACTION]]）
+        let deliveryMode = "always";
+        try {
+          if (task.deliveryPolicyJson) {
+            const parsed = JSON.parse(task.deliveryPolicyJson) as { mode?: string };
+            if (parsed.mode) deliveryMode = parsed.mode;
+          }
+        } catch {
+          // 忽略格式错误
+        }
+        const pendingApprovals = listApprovalsByRun(this.sqlite, agentRunId).filter(
+          (a) => a.status === "pending",
+        ).length;
+        const shouldNotify =
+          deliveryMode !== "never" &&
+          runStatus !== "canceled" &&
+          (deliveryMode === "always" ||
+            runStatus === "failed" ||
+            pendingApprovals > 0 ||
+            (deliveryMode === "action_needed" && runStatus !== "skipped"));
+        if (shouldNotify) {
+          createLocalNotification(this.sqlite, {
+            id: makeId("lntf"),
+            workspaceId: task.workspaceId,
+            taskId: task.id,
+            sessionId: targetSessionId,
+            level: runStatus === "failed" ? "error" : pendingApprovals > 0 ? "warn" : "success",
+            title:
+              runStatus === "failed"
+                ? `定时任务失败：${task.name}`
+                : pendingApprovals > 0
+                  ? `定时任务待确认：${task.name}`
+                  : `定时任务已完成：${task.name}`,
+            body: (errText ?? summaryText ?? "").slice(0, 200),
+          });
+        }
 
         const latest = getLocalTask(this.sqlite, task.id);
         if (!latest) return;
@@ -353,13 +435,15 @@ export class LocalTaskScheduler {
         });
       },
     });
+    this.runningTasks.set(task.id, agentRunId);
 
     const createdRun = createLocalTaskRun(this.sqlite, {
       id: taskRunId,
       taskId: task.id,
       workspaceId: task.workspaceId,
-      triggerSource,
-      scheduledFor: triggerSource === "schedule" ? task.nextRunAt : null,
+      triggerSource: triggerSource === "schedule" ? "cron" : triggerSource,
+      scheduledFor:
+        triggerSource === "cron" || triggerSource === "schedule" ? task.nextRunAt : null,
       status: "running",
       sessionId: targetSessionId,
       agentRunId,

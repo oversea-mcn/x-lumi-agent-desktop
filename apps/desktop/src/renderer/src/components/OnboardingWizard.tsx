@@ -454,31 +454,34 @@ export function OnboardingWizard({
                     )}
                   </div>
 
-                  <div className="flex items-center justify-center gap-2 pt-1 text-[11px] text-ink-faint">
-                    <button
-                      type="button"
-                      onClick={() => setSiteOrigin("https://www.solomcn.com")}
-                      className={
-                        siteOrigin === "https://www.solomcn.com"
-                          ? "font-medium text-ink underline"
-                          : "hover:text-ink-muted"
-                      }
-                    >
-                      正式版
-                    </button>
-                    <span>·</span>
-                    <button
-                      type="button"
-                      onClick={() => setSiteOrigin("https://staging.solomcn.com")}
-                      className={
-                        siteOrigin === "https://staging.solomcn.com"
-                          ? "font-medium text-ink underline"
-                          : "hover:text-ink-muted"
-                      }
-                    >
-                      测试版
-                    </button>
-                  </div>
+                  {(import.meta.env.DEV ||
+                    window.localStorage.getItem("lumi.dev.show_staging") === "1") && (
+                    <div className="flex items-center justify-center gap-2 pt-1 text-[11px] text-ink-faint">
+                      <button
+                        type="button"
+                        onClick={() => setSiteOrigin("https://www.solomcn.com")}
+                        className={
+                          siteOrigin === "https://www.solomcn.com"
+                            ? "font-medium text-ink underline"
+                            : "hover:text-ink-muted"
+                        }
+                      >
+                        正式版
+                      </button>
+                      <span>·</span>
+                      <button
+                        type="button"
+                        onClick={() => setSiteOrigin("https://staging.solomcn.com")}
+                        className={
+                          siteOrigin === "https://staging.solomcn.com"
+                            ? "font-medium text-ink underline"
+                            : "hover:text-ink-muted"
+                        }
+                      >
+                        测试版
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -2,11 +2,14 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   createApproval,
   createLocalTask,
+  getApproval,
   getWorkspace,
   listLocalTasks,
+  listPendingApprovalsByRun,
   searchKnowledgeDocs,
+  transitionApproval,
 } from "@lumi-desktop/db";
-import { makeId } from "@lumi-desktop/shared";
+import { type ApprovalKind, makeId } from "@lumi-desktop/shared";
 import {
   getPlatformSpec,
   listBuiltinSkills,
@@ -21,6 +24,7 @@ import {
   parseNaturalScheduleText,
 } from "./local-schedule.ts";
 import type { LumiCloudAccountStore } from "./lumi-cloud.ts";
+import { normalizeProposePublishInput } from "./publish-approval-normalizer.ts";
 import { deriveIntervalMinutes } from "./task-scheduler.ts";
 
 interface McpToolDef {
@@ -180,26 +184,83 @@ const LUMI_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: "propose_publish",
-    description: "生成一条待人工签核的社媒发布卡（冻结文案与本地素材路径，绝不跳过人签直接发布）。",
+    description:
+      "生成一条待人工签核的社媒发布卡（冻结文案、多账号目标与本地素材路径，绝不跳过人签直接发布）。先调用 list_connections 获取目标账号的 connectionId 并放入 targets；多平台发布同一素材请合并为单次调用。",
     inputSchema: {
       type: "object",
       properties: {
+        targets: {
+          type: "array",
+          description: "目标账号列表（推荐，优先使用 list_connections 返回的 connectionId）",
+          items: {
+            type: "object",
+            properties: {
+              connectionId: { type: "string", description: "目标账号的 connectionId" },
+              platform: {
+                type: "string",
+                description:
+                  "平台名（如 tiktok / youtube / instagram / facebook / threads / x / pinterest / linkedin）",
+              },
+              handle: { type: "string", description: "可选账号展示名或 @handle" },
+              title: { type: "string", description: "可选单账号标题覆盖" },
+              body: { type: "string", description: "可选单账号正文覆盖" },
+              hashtags: {
+                type: "array",
+                items: { type: "string" },
+                description: "可选单账号标签覆盖",
+              },
+              scheduleAt: {
+                type: ["string", "null"],
+                description: "可选单账号 ISO-8601 定时发布时间",
+              },
+              options: {
+                type: "object",
+                description:
+                  "可选平台高级参数（如 TikTok isAigc / privacyLevel，YouTube visibility / madeForKids 等）",
+              },
+            },
+            required: ["connectionId", "platform"],
+          },
+        },
         platforms: {
           type: "array",
           items: { type: "string" },
-          description: '目标平台列表（如 ["tiktok", "youtube"]）',
+          description:
+            '兼容简写：目标平台列表（如 ["tiktok", "youtube"]），未传 targets 时自动匹配当前空间对应账号',
         },
-        title: { type: "string", description: "可选标题" },
-        caption: { type: "string", description: "正文文案" },
+        title: { type: "string", description: "可选标题（YouTube / Pinterest 建议填写）" },
+        body: { type: "string", description: "默认正文文案" },
+        caption: { type: "string", description: "兼容别名：正文文案（同 body）" },
         mediaPaths: {
           type: "array",
           items: { type: "string" },
-          description: "本机素材文件路径列表",
+          description: "本机素材文件路径列表（相对工作区或授权目录绝对路径）",
         },
-        hashtags: { type: "array", items: { type: "string" }, description: "标签列表" },
+        coverPath: {
+          type: "string",
+          description: "可选本机视频封面图片路径（如 ep15.jpg）",
+        },
+        hashtags: { type: "array", items: { type: "string" }, description: "话题标签列表" },
+        scheduleAt: {
+          type: "string",
+          description: "可选默认 ISO-8601 定时发布时间（带时区）；留空表示审核后立即发布",
+        },
+        why: { type: "string", description: "可选发布说明或依据" },
         summary: { type: "string", description: "签核卡片摘要" },
       },
-      required: ["platforms", "caption"],
+    },
+  },
+  {
+    name: "withdraw_card",
+    description:
+      "撤回一张尚未被用户签字（status=pending）的签核卡（如选错账号、漏填封面或定时时间，撤回后方可重新提议）。已签字的卡不可撤回。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cardId: { type: "string", description: "待撤回的签核卡 ID（如 apr_xxx）" },
+        reason: { type: "string", description: "可选撤回原因" },
+      },
+      required: ["cardId"],
     },
   },
   {
@@ -246,6 +307,14 @@ const LUMI_MCP_TOOLS: McpToolDef[] = [
 export interface LumiMcpDeps {
   sqlite: DatabaseSync;
   lumiCloud: LumiCloudAccountStore;
+  resolveActiveRunId?: (sessionId: string) => string | null;
+  onApprovalCreated?: (input: {
+    sessionId: string;
+    runId?: string | null;
+    approvalId: string;
+    kind: ApprovalKind;
+    summary: string;
+  }) => void;
 }
 
 function asTextResult(
@@ -295,7 +364,7 @@ async function callCloudJson(
 
 export async function executeLumiMcpTool(
   deps: LumiMcpDeps,
-  ctx: { workspaceId: string; sessionId?: string },
+  ctx: { workspaceId: string; sessionId?: string; runId?: string },
   toolName: string,
   rawArgs: Record<string, unknown>,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
@@ -495,42 +564,91 @@ export async function executeLumiMcpTool(
     }
 
     case "propose_publish": {
-      const platforms = Array.isArray(rawArgs.platforms)
-        ? rawArgs.platforms.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-        : [];
-      const caption = typeof rawArgs.caption === "string" ? rawArgs.caption.trim() : "";
-      if (platforms.length === 0 || !caption) {
-        return asTextResult({ error: "缺少 platforms 或 caption" }, true);
+      const normalized = await normalizeProposePublishInput({
+        rawArgs,
+        workspace: ws,
+        lumiCloud: deps.lumiCloud,
+      });
+      if (!normalized.ok) {
+        return asTextResult({ error: normalized.error }, true);
       }
       const approvalId = makeId("apr");
-      const summary =
-        typeof rawArgs.summary === "string" && rawArgs.summary.trim()
-          ? rawArgs.summary.trim()
-          : `发布到 ${platforms.join(", ")}：${caption.slice(0, 40)}`;
+      const sessionId = ctx.sessionId ?? makeId("ses");
+      const activeRunId =
+        ctx.runId ?? (ctx.sessionId ? (deps.resolveActiveRunId?.(ctx.sessionId) ?? null) : null);
+      if (activeRunId) {
+        const existingPending = listPendingApprovalsByRun(
+          deps.sqlite,
+          activeRunId,
+          "social_publish",
+        );
+        const first = existingPending[0];
+        if (first) {
+          return asTextResult(
+            {
+              error: `本轮已存在待审核发布卡 ${first.id}。多账号发布请合并为单次 propose_publish 调用（把全部账号放进 targets 数组）；如需调整方案，请先调用 withdraw_card 撤回旧卡后再重新提交。`,
+            },
+            true,
+          );
+        }
+      }
       const card = createApproval(deps.sqlite, {
         id: approvalId,
         workspaceId: ws.id,
-        sessionId: ctx.sessionId ?? makeId("ses"),
+        sessionId,
+        runId: activeRunId,
         kind: "social_publish",
         idempotencyKey: `pub_${approvalId}`,
-        summary,
-        frozenPayload: {
-          platforms,
-          title: typeof rawArgs.title === "string" ? rawArgs.title : undefined,
-          caption,
-          mediaPaths: Array.isArray(rawArgs.mediaPaths)
-            ? rawArgs.mediaPaths.filter((m): m is string => typeof m === "string")
-            : [],
-          hashtags: Array.isArray(rawArgs.hashtags)
-            ? rawArgs.hashtags.filter((h): h is string => typeof h === "string")
-            : [],
-        },
+        summary: normalized.summary,
+        frozenPayload: normalized.payload,
+      });
+      deps.onApprovalCreated?.({
+        sessionId,
+        runId: activeRunId,
+        approvalId: card.id,
+        kind: "social_publish",
+        summary: card.summary,
       });
       return asTextResult({
         approvalId: card.id,
         status: card.status,
         summary: card.summary,
-        note: "已生成本地待签核发布卡，需由用户在工作台签字确认后才会执行外发。",
+        targets: normalized.payload.targets.map((t) => ({
+          connectionId: t.connectionId,
+          platform: t.platform,
+          handle: t.handle,
+        })),
+        preflightWarns: normalized.payload.preflightWarns ?? [],
+        note: "已生成本地待签核发布卡并推送至对话，需由用户点击通过审核后才会上传素材并执行外发。",
+      });
+    }
+
+    case "withdraw_card": {
+      const cardId = typeof rawArgs.cardId === "string" ? rawArgs.cardId.trim() : "";
+      if (!cardId) {
+        return asTextResult({ error: "缺少 cardId" }, true);
+      }
+      const existing = getApproval(deps.sqlite, cardId);
+      if (!existing || existing.workspaceId !== ws.id) {
+        return asTextResult({ error: `找不到签核卡: ${cardId}` }, true);
+      }
+      if (existing.status !== "pending") {
+        return asTextResult(
+          { error: `签核卡 ${cardId} 当前状态为 ${existing.status}，仅待审核状态可撤回` },
+          true,
+        );
+      }
+      const reason = typeof rawArgs.reason === "string" ? rawArgs.reason.trim() : undefined;
+      const updated = transitionApproval(deps.sqlite, {
+        id: existing.id,
+        expectedVersion: existing.version,
+        event: { type: "withdraw" },
+        ...(reason ? { result: { withdrawReason: reason } } : {}),
+      });
+      return asTextResult({
+        approvalId: updated.id,
+        status: updated.status,
+        note: "已撤回待审签核卡，可以重新提议。",
       });
     }
 
@@ -543,6 +661,9 @@ export async function executeLumiMcpTool(
         return asTextResult({ error: "缺少 platform / accountId / commentId / replyText" }, true);
       }
       const approvalId = makeId("apr");
+      const sessionId = ctx.sessionId ?? makeId("ses");
+      const activeRunId =
+        ctx.runId ?? (ctx.sessionId ? (deps.resolveActiveRunId?.(ctx.sessionId) ?? null) : null);
       const author =
         typeof rawArgs.commentAuthor === "string" ? rawArgs.commentAuthor.trim() : "粉丝";
       const excerpt =
@@ -550,7 +671,8 @@ export async function executeLumiMcpTool(
       const card = createApproval(deps.sqlite, {
         id: approvalId,
         workspaceId: ws.id,
-        sessionId: ctx.sessionId ?? makeId("ses"),
+        sessionId,
+        runId: activeRunId,
         kind: "comment_reply",
         idempotencyKey: `cmt_${commentId}_${approvalId}`,
         summary: `回复 ${platform} 评论（${author}）：${replyText.slice(0, 40)}`,
@@ -558,16 +680,25 @@ export async function executeLumiMcpTool(
           platform,
           accountId,
           commentId,
+          authorName: author,
+          originalComment: excerpt,
           commentAuthor: author,
           commentExcerpt: excerpt,
           replyText,
         },
       });
+      deps.onApprovalCreated?.({
+        sessionId,
+        runId: activeRunId,
+        approvalId: card.id,
+        kind: "comment_reply",
+        summary: card.summary,
+      });
       return asTextResult({
         approvalId: card.id,
         status: card.status,
         summary: card.summary,
-        note: "已生成本地待签核评论回复卡，需由用户签字确认后才会发出。",
+        note: "已生成本地待签核评论回复卡并推送至对话，需由用户签字确认后才会发出。",
       });
     }
 
@@ -631,7 +762,7 @@ export async function executeLumiMcpTool(
 /** 处理单条 MCP JSON-RPC 2.0 请求（Streamable HTTP 协议）。 */
 export async function handleLumiMcpRpc(
   deps: LumiMcpDeps,
-  ctx: { workspaceId: string; sessionId?: string },
+  ctx: { workspaceId: string; sessionId?: string; runId?: string },
   message: unknown,
 ): Promise<{ status: number; body?: unknown }> {
   if (!message || typeof message !== "object") {

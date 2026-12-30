@@ -1,3 +1,4 @@
+import type { EngineKind, SessionRuntimeState } from "@lumi-desktop/shared";
 import {
   Check,
   ChevronDown,
@@ -316,11 +317,22 @@ function formatReferencedAssetsForPrompt(assets: readonly AssetInfo[]): string {
 }
 
 /** 自由 Prompt 驱动的定时任务创建/编辑弹窗（无写死模板表单，支持 @ 引用资源、/ 调用技能、任意灵活周期与实时触发预览） */
+const TASK_RUNTIME_OPTIONS: ReadonlyArray<{ kind: EngineKind; label: string }> = [
+  { kind: "pi", label: "Lumi 内置" },
+  { kind: "acp-claude", label: "Claude Code" },
+  { kind: "acp-codex", label: "Codex" },
+  { kind: "acp-antigravity", label: "Antigravity" },
+  { kind: "acp-gemini", label: "Gemini CLI" },
+];
+
 export function ScheduleFormDialog({
   identity,
   workspaceId,
   userEmail,
   feishuChannels,
+  defaultRuntime,
+  availableEngines,
+  runtimeCatalogs,
   editingTask,
   preset,
   onOpenNotificationSettings,
@@ -333,6 +345,9 @@ export function ScheduleFormDialog({
   workspaceId: string;
   userEmail?: string | null;
   feishuChannels: DeliveryChannelItem[];
+  defaultRuntime?: { engineKind: EngineKind; modelId: string | null };
+  availableEngines?: Partial<Record<EngineKind, boolean>>;
+  runtimeCatalogs?: Partial<Record<EngineKind, SessionRuntimeState>>;
   editingTask: TaskItem | null;
   preset: PromptStarterPreset | null;
   onOpenNotificationSettings?: () => void;
@@ -385,6 +400,10 @@ export function ScheduleFormDialog({
   const [sessionMode, setSessionMode] = useState<TaskSessionMode>(
     editingTask?.sessionMode ?? "isolated",
   );
+  const [taskEngineKind, setTaskEngineKind] = useState<EngineKind | "">(
+    (editingTask?.engineKind as EngineKind | null) ?? "",
+  );
+  const [taskModelId, setTaskModelId] = useState<string>(editingTask?.modelId ?? "");
   const [deliveryMode, setDeliveryMode] = useState<TaskDeliveryMode>(
     editingTask?.deliveryPolicy?.mode ?? "action_needed",
   );
@@ -627,6 +646,10 @@ export function ScheduleFormDialog({
 
     setSubmitting(true);
     try {
+      const runtimePatch = {
+        engineKind: taskEngineKind || null,
+        modelId: taskEngineKind && taskModelId ? taskModelId : null,
+      };
       if (editingTask) {
         const updated = await tasksApi.update(identity, editingTask.id, {
           title: title.trim() || undefined,
@@ -634,6 +657,7 @@ export function ScheduleFormDialog({
           ...schedulePatch,
           sessionMode,
           deliveryPolicy,
+          ...runtimePatch,
         });
         onToast?.(`已更新「${updated.title}」`);
         await onSaved(updated);
@@ -644,6 +668,7 @@ export function ScheduleFormDialog({
           ...schedulePatch,
           sessionMode,
           deliveryPolicy,
+          ...runtimePatch,
           autoWake: false,
         });
         onToast?.(`已创建定时任务「${created.title}」`);
@@ -1108,6 +1133,58 @@ export function ScheduleFormDialog({
 
           {/* 干净会话与主动触达设置卡片 */}
           <div className="divide-y divide-border/60 rounded-2xl border border-border/80 bg-card text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+              <span className="text-foreground">执行运行时</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="执行运行时"
+                  value={taskEngineKind}
+                  onChange={(e) => {
+                    const nextEng = e.target.value as EngineKind | "";
+                    setTaskEngineKind(nextEng);
+                    if (!nextEng) {
+                      setTaskModelId("");
+                    } else {
+                      const cat = runtimeCatalogs?.[nextEng];
+                      setTaskModelId(cat?.currentModel ?? cat?.models?.[0]?.value ?? "");
+                    }
+                  }}
+                  className="h-8 cursor-pointer rounded-lg border border-border bg-card px-2.5 text-xs text-foreground outline-none"
+                >
+                  <option value="">
+                    跟随默认（
+                    {TASK_RUNTIME_OPTIONS.find((o) => o.kind === defaultRuntime?.engineKind)
+                      ?.label ?? "Lumi 内置"}
+                    ）
+                  </option>
+                  {TASK_RUNTIME_OPTIONS.map((opt) => {
+                    const avail = opt.kind === "pi" || Boolean(availableEngines?.[opt.kind]);
+                    return (
+                      <option key={opt.kind} value={opt.kind} disabled={!avail}>
+                        {opt.label}
+                        {!avail ? "（未安装）" : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+                {taskEngineKind && (runtimeCatalogs?.[taskEngineKind]?.models?.length ?? 0) > 0 && (
+                  <select
+                    aria-label="执行模型"
+                    value={taskModelId}
+                    onChange={(e) => setTaskModelId(e.target.value)}
+                    className="h-8 max-w-[180px] cursor-pointer rounded-lg border border-border bg-card px-2.5 text-xs text-foreground outline-none"
+                  >
+                    <option value="">默认模型</option>
+                    {(runtimeCatalogs?.[taskEngineKind]?.models ?? []).map((m) => (
+                      <option key={m.value} value={m.value}>
+                        {m.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            </div>
+
             <div className="flex items-center justify-between gap-3 px-4 py-3">
               <div>
                 <div className="text-foreground">每次使用干净对话</div>

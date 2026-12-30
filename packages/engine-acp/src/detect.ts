@@ -276,9 +276,21 @@ async function resolveLocalBinary(binary: string, extraDirs: string[]): Promise<
   }
 }
 
-/** 探测当前宿主机（Windows / macOS / WSL Linux 原生 Daemon）已安装的外部运行时。 */
-export async function detectInstalledCliEngines(): Promise<DetectedCliEngine[]> {
-  return Promise.all(
+const CLI_DETECT_TTL_MS = 60_000;
+let cachedCliDetection: { at: number; data: DetectedCliEngine[] } | null = null;
+let cliDetectionInFlight: Promise<DetectedCliEngine[]> | null = null;
+
+/** 探测当前宿主机（Windows / macOS / WSL Linux 原生 Daemon）已安装的外部运行时（带 60s 内存缓存与并发去重）。 */
+export async function detectInstalledCliEngines(opts?: {
+  refresh?: boolean;
+}): Promise<DetectedCliEngine[]> {
+  const now = Date.now();
+  if (!opts?.refresh && cachedCliDetection && now - cachedCliDetection.at < CLI_DETECT_TTL_MS) {
+    return cachedCliDetection.data;
+  }
+  if (cliDetectionInFlight) return cliDetectionInFlight;
+
+  cliDetectionInFlight = Promise.all(
     CLI_CANDIDATES.map(async (c) => {
       const extraDirs = getLocalFallbackDirs(c);
       let resolvedPath: string | null = null;
@@ -322,5 +334,14 @@ export async function detectInstalledCliEngines(): Promise<DetectedCliEngine[]> 
         adapterPackage: c.adapterPackage,
       };
     }),
-  );
+  )
+    .then((data) => {
+      cachedCliDetection = { at: Date.now(), data };
+      return data;
+    })
+    .finally(() => {
+      cliDetectionInFlight = null;
+    });
+
+  return cliDetectionInFlight;
 }

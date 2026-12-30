@@ -24,6 +24,8 @@ export interface LocalTaskRecord {
   overlapPolicy: "skip" | "allow";
   deliveryPolicyJson: string | null;
   conversationId: string | null;
+  engineKind: string | null;
+  modelId: string | null;
   lastRunAt: number | null;
   nextRunAt: number | null;
   lastRunId: string | null;
@@ -39,7 +41,7 @@ export interface LocalTaskRunRecord {
   id: string;
   taskId: string;
   workspaceId: string;
-  triggerSource: "schedule" | "manual" | "retry";
+  triggerSource: "cron" | "schedule" | "manual" | "retry";
   scheduledFor: number | null;
   status: LocalTaskRunStatus;
   sessionId: string | null;
@@ -66,6 +68,8 @@ interface RawLocalTaskRow {
   overlap_policy: string | null;
   delivery_policy_json: string | null;
   conversation_id: string | null;
+  engine_kind: string | null;
+  model_id: string | null;
   last_run_at: number | null;
   next_run_at: number | null;
   last_run_id: string | null;
@@ -126,6 +130,8 @@ function toRecord(row: RawLocalTaskRow): LocalTaskRecord {
     overlapPolicy: row.overlap_policy === "allow" ? "allow" : "skip",
     deliveryPolicyJson: row.delivery_policy_json,
     conversationId: row.conversation_id,
+    engineKind: row.engine_kind ?? null,
+    modelId: row.model_id ?? null,
     lastRunAt: row.last_run_at,
     nextRunAt: row.next_run_at,
     lastRunId: row.last_run_id,
@@ -140,8 +146,8 @@ function toRecord(row: RawLocalTaskRow): LocalTaskRecord {
 
 function toRunRecord(row: RawLocalTaskRunRow): LocalTaskRunRecord {
   const src = row.trigger_source;
-  const triggerSource: "schedule" | "manual" | "retry" =
-    src === "manual" || src === "retry" ? src : "schedule";
+  const triggerSource: "cron" | "schedule" | "manual" | "retry" =
+    src === "manual" || src === "retry" || src === "cron" ? src : "schedule";
   const st = row.status;
   const status: LocalTaskRunStatus =
     st === "running" ||
@@ -198,6 +204,8 @@ export function createLocalTask(
     sessionMode: "isolated" | "shared";
     overlapPolicy: "skip" | "allow";
     deliveryPolicyJson: string | null;
+    engineKind?: string | null;
+    modelId?: string | null;
     nextRunAt: number | null;
   },
 ): LocalTaskRecord {
@@ -207,8 +215,8 @@ export function createLocalTask(
       `INSERT INTO scheduled_tasks (
         id, workspace_id, name, prompt, interval_minutes, enabled,
         status, schedule_json, session_mode, overlap_policy, delivery_policy_json,
-        next_run_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        engine_kind, model_id, next_run_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.id,
@@ -222,6 +230,8 @@ export function createLocalTask(
       input.sessionMode,
       input.overlapPolicy,
       input.deliveryPolicyJson,
+      input.engineKind ?? null,
+      input.modelId ?? null,
       input.nextRunAt,
       now,
       now,
@@ -245,6 +255,8 @@ export function updateLocalTask(
     overlapPolicy: "skip" | "allow";
     deliveryPolicyJson: string | null;
     conversationId: string | null;
+    engineKind: string | null;
+    modelId: string | null;
     lastRunAt: number | null;
     nextRunAt: number | null;
     lastRunId: string | null;
@@ -262,7 +274,7 @@ export function updateLocalTask(
       `UPDATE scheduled_tasks
        SET name = ?, prompt = ?, interval_minutes = ?, enabled = ?,
            status = ?, schedule_json = ?, session_mode = ?, overlap_policy = ?,
-           delivery_policy_json = ?, conversation_id = ?,
+           delivery_policy_json = ?, conversation_id = ?, engine_kind = ?, model_id = ?,
            last_run_at = ?, next_run_at = ?, last_run_id = ?,
            last_status = ?, last_summary = ?, last_error = ?, finished_at = ?,
            updated_at = ?
@@ -279,6 +291,8 @@ export function updateLocalTask(
       patch.overlapPolicy ?? cur.overlapPolicy,
       patch.deliveryPolicyJson !== undefined ? patch.deliveryPolicyJson : cur.deliveryPolicyJson,
       patch.conversationId !== undefined ? patch.conversationId : cur.conversationId,
+      patch.engineKind !== undefined ? patch.engineKind : cur.engineKind,
+      patch.modelId !== undefined ? patch.modelId : cur.modelId,
       patch.lastRunAt !== undefined ? patch.lastRunAt : cur.lastRunAt,
       patch.nextRunAt !== undefined ? patch.nextRunAt : cur.nextRunAt,
       patch.lastRunId !== undefined ? patch.lastRunId : cur.lastRunId,
@@ -319,7 +333,7 @@ export function createLocalTaskRun(
     id: string;
     taskId: string;
     workspaceId: string;
-    triggerSource: "schedule" | "manual" | "retry";
+    triggerSource: "cron" | "schedule" | "manual" | "retry";
     scheduledFor: number | null;
     status: LocalTaskRunStatus;
     sessionId: string | null;

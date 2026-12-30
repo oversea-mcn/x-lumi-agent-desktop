@@ -9,6 +9,12 @@ import type { RuntimeOptionChoice, SessionRuntimeState } from "@lumi-desktop/sha
 import { AcpJsonRpcPeer } from "./acp-peer.ts";
 import { detectInstalledCliEngines } from "./detect.ts";
 import { buildCleanCliEnv, ensureSafeWorkspaceDir, normalizeMcpServerKey } from "./env-utils.ts";
+import {
+  type CachedEngineCatalog,
+  catalogToRuntimeState,
+  getCachedEngineCatalog,
+  saveCachedEngineCatalog,
+} from "./model-catalog.ts";
 
 interface CodexModelCatalogEntry {
   id: string;
@@ -144,6 +150,44 @@ export class CodexAppServerEngine implements LumiAgentEngine {
   readonly kind = "acp-codex" as const;
   private readonly liveSessions = new Map<string, LiveCodexSession>();
   private readonly activeRunToSession = new Map<string, LiveCodexSession>();
+  private readonly desiredConfig = new Map<
+    string,
+    { model: string | null; effort: string | null }
+  >();
+  private probeInFlight: Promise<SessionRuntimeState | null> | null = null;
+
+  private saveCatalog(catalog: CodexModelCatalogEntry[]): CachedEngineCatalog | null {
+    if (catalog.length === 0) return null;
+    const models: RuntimeOptionChoice[] = catalog.map((m) => ({
+      value: m.id,
+      name: m.displayName,
+    }));
+    const effortsByModel: CachedEngineCatalog["effortsByModel"] = {};
+    for (const m of catalog) {
+      effortsByModel[m.id] = {
+        efforts: m.efforts,
+        defaultEffort: m.defaultEffort,
+      };
+    }
+    const first = catalog[0];
+    const entry: CachedEngineCatalog = {
+      engineKind: "acp-codex",
+      supportsSteer: true,
+      models,
+      efforts: first?.efforts ?? [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Med" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "Extra" },
+      ],
+      defaultModel: first?.id ?? null,
+      defaultEffort: first?.defaultEffort ?? "medium",
+      effortsByModel,
+      updatedAt: Date.now(),
+    };
+    saveCachedEngineCatalog(entry);
+    return entry;
+  }
 
   private toRuntimeState(live: LiveCodexSession | undefined): SessionRuntimeState {
     const models: RuntimeOptionChoice[] = (live?.catalog ?? []).map((m) => ({
@@ -477,6 +521,9 @@ export class CodexAppServerEngine implements LumiAgentEngine {
 
       const modelsRaw = await peer.request("model/list", {}, 20_000).catch(() => null);
       const catalog = parseCodexModelList(modelsRaw);
+      this.saveCatalog(catalog);
+
+      const desired = this.desiredConfig.get(sessionId);
 
       const mcpConfig = buildCodexMcpConfig(options?.mcpServers);
       const threadParams: Record<string, unknown> = {
@@ -524,9 +571,13 @@ export class CodexAppServerEngine implements LumiAgentEngine {
         mcpFingerprint,
         systemPromptSent: resumed,
         catalog,
-        currentModel: prevModel ?? threadRes.model ?? catalog[0]?.id ?? null,
+        currentModel: desired?.model ?? prevModel ?? threadRes.model ?? catalog[0]?.id ?? null,
         currentEffort:
-          prevEffort ?? threadRes.reasoningEffort ?? catalog[0]?.defaultEffort ?? "medium",
+          desired?.effort ??
+          prevEffort ??
+          threadRes.reasoningEffort ??
+          catalog[0]?.defaultEffort ??
+          "medium",
         contextUsedTokens: 0,
         contextWindowTokens: 0,
         activeTurn: null,
@@ -542,42 +593,131 @@ export class CodexAppServerEngine implements LumiAgentEngine {
     }
   }
 
+  async probeModelCatalog(opts?: {
+    refresh?: boolean;
+    workspaceDir?: string;
+  }): Promise<SessionRuntimeState | null> {
+    if (!opts?.refresh) {
+      const cached = getCachedEngineCatalog("acp-codex");
+      if (cached) return catalogToRuntimeState(cached);
+    }
+    if (this.probeInFlight) return this.probeInFlight;
+
+    this.probeInFlight = (async (): Promise<SessionRuntimeState | null> => {
+      const detected = await detectInstalledCliEngines({ refresh: opts?.refresh });
+      const info = detected.find((d) => d.kind === "acp-codex");
+      if (!info?.available || !info.resolvedPath) return null;
+
+      const safeCwd = ensureSafeWorkspaceDir(opts?.workspaceDir || process.cwd(), "probe");
+      const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(info.resolvedPath);
+      const proc = spawn(info.resolvedPath, ["app-server"], {
+        cwd: safeCwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        shell: isWinCmd,
+        windowsHide: true,
+        env: buildCleanCliEnv(info.resolvedPath),
+      });
+      if (!proc.stdout || !proc.stdin) {
+        proc.kill();
+        return null;
+      }
+      const peer = new AcpJsonRpcPeer(proc.stdout, proc.stdin, {});
+      try {
+        await peer.request(
+          "initialize",
+          {
+            clientInfo: { name: "lumi_desktop", title: "Lumi Desktop", version: "0.1.0" },
+            capabilities: { experimentalApi: true },
+          },
+          20_000,
+        );
+        await peer.notify("initialized", {});
+        const modelsRaw = await peer.request("model/list", {}, 15_000).catch(() => null);
+        const catalog = parseCodexModelList(modelsRaw);
+        const saved = this.saveCatalog(catalog);
+        return saved ? catalogToRuntimeState(saved) : null;
+      } catch {
+        const cached = getCachedEngineCatalog("acp-codex");
+        return cached ? catalogToRuntimeState(cached) : null;
+      } finally {
+        peer.close();
+        proc.kill("SIGTERM");
+      }
+    })().finally(() => {
+      this.probeInFlight = null;
+    });
+
+    return this.probeInFlight;
+  }
+
   async getSessionRuntimeState(
     sessionId: string,
     workspaceDir: string,
-    options?: { externalSessionId?: string | null; mcpServers?: McpHttpServerConfig[] },
   ): Promise<SessionRuntimeState> {
     const existing = this.liveSessions.get(sessionId);
     if (existing && !existing.peer.closed) {
       return this.toRuntimeState(existing);
     }
-    const live = await this.getOrCreateSession(sessionId, sessionId, workspaceDir, options);
-    return this.toRuntimeState(live);
+    const desired = this.desiredConfig.get(sessionId);
+    const cached = getCachedEngineCatalog("acp-codex");
+    if (cached) {
+      return catalogToRuntimeState(cached, desired);
+    }
+    const probed = await this.probeModelCatalog({ workspaceDir });
+    if (probed) {
+      const fresh = getCachedEngineCatalog("acp-codex");
+      return fresh ? catalogToRuntimeState(fresh, desired) : probed;
+    }
+    return this.toRuntimeState(undefined);
   }
 
   async setSessionConfig(
     sessionId: string,
     workspaceDir: string,
     patch: { model?: string; effort?: string },
-    options?: { externalSessionId?: string | null; mcpServers?: McpHttpServerConfig[] },
   ): Promise<SessionRuntimeState> {
-    const live = await this.getOrCreateSession(sessionId, sessionId, workspaceDir, options);
-    if (patch.model !== undefined) {
-      live.currentModel = patch.model;
-      const entry = live.catalog.find((m) => m.id === patch.model);
-      if (
-        entry &&
-        live.currentEffort &&
-        entry.efforts.length > 0 &&
-        !entry.efforts.some((e) => e.value === live.currentEffort)
-      ) {
-        live.currentEffort = entry.defaultEffort;
+    const prev = this.desiredConfig.get(sessionId) ?? { model: null, effort: null };
+    const next = {
+      model: patch.model !== undefined ? patch.model : prev.model,
+      effort: patch.effort !== undefined ? patch.effort : prev.effort,
+    };
+    this.desiredConfig.set(sessionId, next);
+
+    const existing = this.liveSessions.get(sessionId);
+    if (existing && !existing.peer.closed) {
+      if (patch.model !== undefined) {
+        existing.currentModel = patch.model;
+        const entry = existing.catalog.find((m) => m.id === patch.model);
+        if (
+          entry &&
+          existing.currentEffort &&
+          entry.efforts.length > 0 &&
+          !entry.efforts.some((e) => e.value === existing.currentEffort)
+        ) {
+          existing.currentEffort = entry.defaultEffort;
+        }
       }
+      if (patch.effort !== undefined) {
+        existing.currentEffort = patch.effort;
+      }
+      return this.toRuntimeState(existing);
     }
-    if (patch.effort !== undefined) {
-      live.currentEffort = patch.effort;
+
+    // 延迟启动：未发消息前不冷启 codex app-server，直接合并目录缓存秒回
+    const cached = getCachedEngineCatalog("acp-codex");
+    if (cached) {
+      return catalogToRuntimeState(cached, next);
     }
-    return this.toRuntimeState(live);
+    const probed = await this.probeModelCatalog({ workspaceDir });
+    const fresh = getCachedEngineCatalog("acp-codex");
+    if (fresh) return catalogToRuntimeState(fresh, next);
+    return (
+      probed ?? {
+        ...this.toRuntimeState(undefined),
+        currentModel: next.model,
+        currentEffort: next.effort ?? "medium",
+      }
+    );
   }
 
   async runTurn(request: EngineRunRequest): Promise<EngineRunResult> {

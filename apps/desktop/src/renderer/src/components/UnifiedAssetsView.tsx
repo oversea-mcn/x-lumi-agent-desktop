@@ -26,6 +26,47 @@ import {
   subscribeDaemonBaseUrl,
 } from "../lib/daemon.ts";
 
+function LazyGridVideo({ url }: { url: string }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || visible) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "160px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [visible]);
+
+  return (
+    <div ref={ref} className="size-full">
+      {visible ? (
+        <video
+          src={`${url}#t=0.1`}
+          muted
+          playsInline
+          preload="metadata"
+          className="size-full object-cover"
+        >
+          <track kind="captions" />
+        </video>
+      ) : (
+        <div className="flex size-full items-center justify-center bg-foreground/85 text-background">
+          <Film className="size-6 opacity-75" />
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface UnifiedAssetsViewProps {
   cloudWorkspaceId: string | null;
   cloudWorkspaceName: string | null;
@@ -323,19 +364,12 @@ export function UnifiedAssetsView({
                               src={url}
                               alt={item.name}
                               loading="lazy"
+                              decoding="async"
                               className="size-full object-cover transition-transform duration-200 group-hover:scale-105"
                             />
                           ) : item.kind === "video" ? (
                             <>
-                              <video
-                                src={`${url}#t=0.1`}
-                                muted
-                                playsInline
-                                preload="metadata"
-                                className="size-full object-cover"
-                              >
-                                <track kind="captions" />
-                              </video>
+                              <LazyGridVideo url={url} />
                               <span className="absolute right-2 bottom-2 grid size-7 place-items-center rounded-full bg-foreground/80 text-background shadow-sm">
                                 <Play className="ml-0.5 size-3.5 fill-current" />
                               </span>

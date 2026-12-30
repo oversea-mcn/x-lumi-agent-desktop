@@ -5,6 +5,32 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { type Caller, type NotificationItem, notificationsApi } from "@/lib/api";
+import { daemonApi, type LocalNotificationItem } from "../../../lib/daemon.ts";
+
+function localToNotificationItem(n: LocalNotificationItem): NotificationItem {
+  return {
+    id: n.id,
+    tenantId: n.tenantId,
+    workspaceId: n.workspaceId,
+    userId: null,
+    taskId: n.taskId,
+    taskRunId: null,
+    kind: n.level === "error" ? "task_run_failed" : "task_run_completed",
+    severity: n.level === "error" ? "error" : n.level === "warn" ? "warn" : "info",
+    title: n.title,
+    body: n.body,
+    actionLink: null,
+    metadata: {
+      ...(n.conversationId ? { conversationId: n.conversationId } : {}),
+      ...(n.taskId ? { taskId: n.taskId } : {}),
+      source: "local",
+    },
+    deliveries: {},
+    readAt: n.readAt,
+    createdAt: n.createdAt,
+    updatedAt: n.createdAt,
+  };
+}
 
 function formatShortTime(iso: string): string {
   const d = new Date(iso);
@@ -25,12 +51,14 @@ function formatShortTime(iso: string): string {
 export function NotificationBell({
   identity,
   workspaceId,
+  localWorkspaceId,
   canWrite,
   onOpenConversation,
   onOpenTasks,
 }: {
   identity: Caller;
   workspaceId: string | null;
+  localWorkspaceId?: string | null;
   canWrite: boolean;
   onOpenConversation: (conversationId: string, fallbackTitle: string) => void;
   onOpenTasks: () => void;
@@ -39,30 +67,48 @@ export function NotificationBell({
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [loading, setLoading] = useState(false);
+  const effectiveLocalWsId = localWorkspaceId ?? workspaceId;
 
   const load = useCallback(async () => {
-    if (!workspaceId) {
+    if (!workspaceId && !effectiveLocalWsId) {
       setItems([]);
       setUnreadCount(0);
       return;
     }
     try {
-      const res = await notificationsApi.list(identity, workspaceId, { limit: 30 });
-      setItems(res.items);
-      setUnreadCount(res.unreadCount);
+      const [cloudRes, localRes] = await Promise.all([
+        workspaceId
+          ? notificationsApi.list(identity, workspaceId, { limit: 30 }).catch(() => null)
+          : Promise.resolve(null),
+        effectiveLocalWsId
+          ? daemonApi.listLocalNotifications(effectiveLocalWsId, 30).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const mergedMap = new Map<string, NotificationItem>();
+      for (const item of cloudRes?.items ?? []) {
+        mergedMap.set(item.id, item);
+      }
+      for (const localItem of localRes?.items ?? []) {
+        mergedMap.set(localItem.id, localToNotificationItem(localItem));
+      }
+      const merged = [...mergedMap.values()]
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .slice(0, 40);
+      setItems(merged);
+      setUnreadCount(merged.filter((x) => !x.readAt).length);
     } catch {
       // 静默忽略瞬态轮询异常
     }
-  }, [identity, workspaceId]);
+  }, [identity, workspaceId, effectiveLocalWsId]);
 
   useEffect(() => {
     void load();
-    if (!workspaceId) return;
+    if (!workspaceId && !effectiveLocalWsId) return;
     const timer = window.setInterval(() => {
       void load();
     }, 30_000);
     return () => window.clearInterval(timer);
-  }, [load, workspaceId]);
+  }, [load, workspaceId, effectiveLocalWsId]);
 
   useEffect(() => {
     if (!open) return;
@@ -71,9 +117,12 @@ export function NotificationBell({
   }, [open, load]);
 
   const handleMarkAllRead = async () => {
-    if (!workspaceId || !canWrite || unreadCount === 0) return;
+    if ((!workspaceId && !effectiveLocalWsId) || unreadCount === 0) return;
     try {
-      await notificationsApi.markAllRead(identity, workspaceId);
+      await Promise.allSettled([
+        workspaceId && canWrite ? notificationsApi.markAllRead(identity, workspaceId) : null,
+        effectiveLocalWsId ? daemonApi.markAllLocalNotificationsRead(effectiveLocalWsId) : null,
+      ]);
       setUnreadCount(0);
       setItems((prev) =>
         prev.map((item) => (item.readAt ? item : { ...item, readAt: new Date().toISOString() })),
@@ -84,8 +133,13 @@ export function NotificationBell({
   };
 
   const handleClickItem = async (item: NotificationItem) => {
-    if (!item.readAt && canWrite) {
-      void notificationsApi.markRead(identity, item.id).catch(() => {});
+    const isLocal = item.id.startsWith("lntf_");
+    if (!item.readAt && (isLocal || canWrite)) {
+      if (isLocal) {
+        void daemonApi.markLocalNotificationRead(item.id).catch(() => {});
+      } else {
+        void notificationsApi.markRead(identity, item.id).catch(() => {});
+      }
       setItems((prev) =>
         prev.map((x) => (x.id === item.id ? { ...x, readAt: new Date().toISOString() } : x)),
       );

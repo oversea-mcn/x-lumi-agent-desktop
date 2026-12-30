@@ -84,6 +84,32 @@ export function getApproval(sqlite: DatabaseSync, id: string): ApprovalRecord | 
   return row ? toRecord(row) : null;
 }
 
+export function listPendingApprovalsByRun(
+  sqlite: DatabaseSync,
+  runId: string,
+  kind?: string,
+): ApprovalRecord[] {
+  const rows = kind
+    ? (sqlite
+        .prepare(
+          "SELECT * FROM approvals WHERE run_id = ? AND kind = ? AND status = 'pending' ORDER BY created_at DESC",
+        )
+        .all(runId, kind) as unknown as ApprovalRow[])
+    : (sqlite
+        .prepare(
+          "SELECT * FROM approvals WHERE run_id = ? AND status = 'pending' ORDER BY created_at DESC",
+        )
+        .all(runId) as unknown as ApprovalRow[]);
+  return rows.map(toRecord);
+}
+
+export function listApprovalsByRun(sqlite: DatabaseSync, runId: string): ApprovalRecord[] {
+  const rows = sqlite
+    .prepare("SELECT * FROM approvals WHERE run_id = ? ORDER BY created_at DESC")
+    .all(runId) as unknown as ApprovalRow[];
+  return rows.map(toRecord);
+}
+
 export function createApproval(
   sqlite: DatabaseSync,
   input: {
@@ -177,6 +203,87 @@ export function transitionApproval(
 
   const updated = getApproval(sqlite, input.id);
   if (!updated) throw new Error(`更新签核卡后读取失败: ${input.id}`);
+  return updated;
+}
+
+/** 仅允许在 pending 态编辑签核卡冻结载荷（乐观锁防并发覆盖）。 */
+export function updatePendingApproval(
+  sqlite: DatabaseSync,
+  input: {
+    id: string;
+    expectedVersion?: number;
+    frozenPayload: unknown;
+    summary?: string;
+  },
+): ApprovalRecord {
+  const current = getApproval(sqlite, input.id);
+  if (!current) throw new Error(`找不到签核卡: ${input.id}`);
+  if (current.status !== "pending") {
+    throw new Error(`签核卡当前状态为 ${current.status}，仅待审核状态可修改`);
+  }
+  const expectedVersion = input.expectedVersion ?? current.version;
+  if (current.version !== expectedVersion) {
+    throw new OptimisticLockError(input.id);
+  }
+  const now = Date.now();
+  const nextSummary = input.summary?.trim() ? input.summary.trim() : current.summary;
+  const res = sqlite
+    .prepare(
+      `UPDATE approvals
+       SET version = ?, summary = ?, frozen_payload_json = ?, updated_at = ?
+       WHERE id = ? AND version = ? AND status = 'pending'`,
+    )
+    .run(
+      current.version + 1,
+      nextSummary,
+      JSON.stringify(input.frozenPayload),
+      now,
+      input.id,
+      expectedVersion,
+    );
+  if (Number(res.changes) !== 1) {
+    throw new OptimisticLockError(input.id);
+  }
+  const updated = getApproval(sqlite, input.id);
+  if (!updated) throw new Error(`编辑签核卡后读取失败: ${input.id}`);
+  return updated;
+}
+
+/** 回写签核卡的执行结果（如轮询云端最新链接/取消排期）或缓存已上传的媒体 URL。 */
+export function patchApprovalRecord(
+  sqlite: DatabaseSync,
+  input: {
+    id: string;
+    frozenPayload?: unknown;
+    result?: unknown;
+    status?: ApprovalStatus;
+    errorMessage?: string | null;
+  },
+): ApprovalRecord {
+  const current = getApproval(sqlite, input.id);
+  if (!current) throw new Error(`找不到签核卡: ${input.id}`);
+  const now = Date.now();
+  const payloadJson =
+    input.frozenPayload !== undefined
+      ? JSON.stringify(input.frozenPayload)
+      : JSON.stringify(current.frozenPayload);
+  const resultJson =
+    input.result !== undefined
+      ? JSON.stringify(input.result)
+      : current.result !== null
+        ? JSON.stringify(current.result)
+        : null;
+  const nextStatus = input.status ?? current.status;
+  const nextErr = input.errorMessage !== undefined ? input.errorMessage : current.errorMessage;
+  sqlite
+    .prepare(
+      `UPDATE approvals
+       SET status = ?, frozen_payload_json = ?, result_json = ?, error_message = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+    .run(nextStatus, payloadJson, resultJson, nextErr, now, input.id);
+  const updated = getApproval(sqlite, input.id);
+  if (!updated) throw new Error(`更新签核卡记录失败: ${input.id}`);
   return updated;
 }
 

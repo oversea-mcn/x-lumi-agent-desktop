@@ -29,8 +29,34 @@ interface SessionRow {
   engine_kind: string;
   external_session_id: string | null;
   parent_session_id: string | null;
+  pinned_at: number | null;
+  kind: string | null;
   created_at: number;
   updated_at: number;
+}
+
+interface LocalNotificationRow {
+  id: string;
+  workspace_id: string;
+  task_id: string | null;
+  session_id: string | null;
+  level: string;
+  title: string;
+  body: string;
+  read_at: number | null;
+  created_at: number;
+}
+
+export interface LocalNotificationRecord {
+  id: string;
+  workspaceId: string;
+  taskId: string | null;
+  sessionId: string | null;
+  level: "info" | "success" | "warn" | "error";
+  title: string;
+  body: string;
+  readAt: number | null;
+  createdAt: number;
 }
 
 interface MessageRow {
@@ -109,6 +135,8 @@ function toSession(row: SessionRow): SessionDto {
     engineKind: row.engine_kind as EngineKind,
     externalSessionId: row.external_session_id,
     parentSessionId: row.parent_session_id,
+    pinnedAt: row.pinned_at ?? null,
+    kind: row.kind === "task" ? "task" : "chat",
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -217,7 +245,11 @@ export function updateWorkspace(
 
 export function listSessions(sqlite: DatabaseSync, workspaceId: string): SessionDto[] {
   const rows = sqlite
-    .prepare("SELECT * FROM sessions WHERE workspace_id = ? ORDER BY updated_at DESC")
+    .prepare(
+      `SELECT * FROM sessions
+       WHERE workspace_id = ?
+       ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC`,
+    )
     .all(workspaceId) as unknown as SessionRow[];
   return rows.map(toSession);
 }
@@ -237,14 +269,15 @@ export function createSession(
     title: string;
     engineKind?: EngineKind;
     parentSessionId?: string | null;
+    kind?: "chat" | "task";
   },
 ): SessionDto {
   const now = Date.now();
   sqlite
     .prepare(
       `INSERT INTO sessions (
-        id, workspace_id, title, engine_kind, parent_session_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        id, workspace_id, title, engine_kind, parent_session_id, kind, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.id,
@@ -252,12 +285,116 @@ export function createSession(
       input.title,
       input.engineKind ?? "pi",
       input.parentSessionId ?? null,
+      input.kind ?? "chat",
       now,
       now,
     );
   const created = getSession(sqlite, input.id);
   if (!created) throw new Error(`创建会话失败: ${input.id}`);
   return created;
+}
+
+export function updateSession(
+  sqlite: DatabaseSync,
+  sessionId: string,
+  patch: { title?: string; pinnedAt?: number | null; kind?: "chat" | "task" },
+): SessionDto {
+  const current = getSession(sqlite, sessionId);
+  if (!current) throw new Error(`找不到会话: ${sessionId}`);
+  const nextTitle = patch.title !== undefined ? patch.title : current.title;
+  const nextPinnedAt = patch.pinnedAt !== undefined ? patch.pinnedAt : (current.pinnedAt ?? null);
+  const nextKind = patch.kind !== undefined ? patch.kind : (current.kind ?? "chat");
+  sqlite
+    .prepare("UPDATE sessions SET title = ?, pinned_at = ?, kind = ?, updated_at = ? WHERE id = ?")
+    .run(nextTitle, nextPinnedAt, nextKind, Date.now(), sessionId);
+  const updated = getSession(sqlite, sessionId);
+  if (!updated) throw new Error(`更新会话失败: ${sessionId}`);
+  return updated;
+}
+
+export function deleteSession(sqlite: DatabaseSync, sessionId: string): boolean {
+  const res = sqlite.prepare("DELETE FROM sessions WHERE id = ?").run(sessionId);
+  return Number(res.changes) > 0;
+}
+
+function toLocalNotification(row: LocalNotificationRow): LocalNotificationRecord {
+  const lvl =
+    row.level === "success" || row.level === "warn" || row.level === "error" ? row.level : "info";
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    taskId: row.task_id,
+    sessionId: row.session_id,
+    level: lvl,
+    title: row.title,
+    body: row.body,
+    readAt: row.read_at,
+    createdAt: row.created_at,
+  };
+}
+
+export function createLocalNotification(
+  sqlite: DatabaseSync,
+  input: {
+    id: string;
+    workspaceId: string;
+    taskId?: string | null;
+    sessionId?: string | null;
+    level?: "info" | "success" | "warn" | "error";
+    title: string;
+    body?: string;
+  },
+): LocalNotificationRecord {
+  const now = Date.now();
+  sqlite
+    .prepare(
+      `INSERT INTO local_notifications (
+        id, workspace_id, task_id, session_id, level, title, body, read_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+    )
+    .run(
+      input.id,
+      input.workspaceId,
+      input.taskId ?? null,
+      input.sessionId ?? null,
+      input.level ?? "info",
+      input.title,
+      input.body ?? "",
+      now,
+    );
+  const row = sqlite
+    .prepare("SELECT * FROM local_notifications WHERE id = ?")
+    .get(input.id) as unknown as LocalNotificationRow;
+  return toLocalNotification(row);
+}
+
+export function listLocalNotifications(
+  sqlite: DatabaseSync,
+  workspaceId: string,
+  limit = 50,
+): LocalNotificationRecord[] {
+  const rows = sqlite
+    .prepare(
+      "SELECT * FROM local_notifications WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?",
+    )
+    .all(workspaceId, limit) as unknown as LocalNotificationRow[];
+  return rows.map(toLocalNotification);
+}
+
+export function markLocalNotificationRead(sqlite: DatabaseSync, id: string): boolean {
+  const res = sqlite
+    .prepare("UPDATE local_notifications SET read_at = COALESCE(read_at, ?) WHERE id = ?")
+    .run(Date.now(), id);
+  return Number(res.changes) > 0;
+}
+
+export function markAllLocalNotificationsRead(sqlite: DatabaseSync, workspaceId: string): number {
+  const res = sqlite
+    .prepare(
+      "UPDATE local_notifications SET read_at = ? WHERE workspace_id = ? AND read_at IS NULL",
+    )
+    .run(Date.now(), workspaceId);
+  return Number(res.changes);
 }
 
 export function updateSessionExternalId(
@@ -440,4 +577,47 @@ export function listProviderConfigs(sqlite: DatabaseSync): ProviderConfigRecord[
     hasApiKey: Boolean(r.has_api_key),
     updatedAt: r.updated_at,
   }));
+}
+
+export function getAppSetting<T>(sqlite: DatabaseSync, key: string): T | null {
+  const row = sqlite
+    .prepare("SELECT value_json FROM app_settings WHERE key = ?")
+    .get(key) as unknown as { value_json: string } | undefined;
+  if (!row) return null;
+  try {
+    return JSON.parse(row.value_json) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function setAppSetting(sqlite: DatabaseSync, key: string, value: unknown): void {
+  const now = Date.now();
+  sqlite
+    .prepare(
+      `INSERT INTO app_settings (key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`,
+    )
+    .run(key, JSON.stringify(value), now);
+}
+
+export function updateAllWorkspacesDefaultEngine(
+  sqlite: DatabaseSync,
+  engineKind: EngineKind,
+  modelId?: string | null,
+): void {
+  const now = Date.now();
+  const rows = listWorkspaces(sqlite);
+  for (const ws of rows) {
+    const nextModel: ModelConfig =
+      engineKind === "pi" && modelId ? { ...ws.defaultModel, modelId } : ws.defaultModel;
+    sqlite
+      .prepare(
+        "UPDATE workspaces SET default_engine = ?, default_model_json = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(engineKind, JSON.stringify(nextModel), now, ws.id);
+  }
 }

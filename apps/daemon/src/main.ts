@@ -18,15 +18,22 @@ function resolveDefaultDataDir(): string {
 }
 
 const defaultDataDir = resolveDefaultDataDir();
+if (!process.env.LUMI_DATA_DIR) {
+  process.env.LUMI_DATA_DIR = defaultDataDir;
+}
 const dbPath = process.env.LUMI_DB_PATH ?? join(defaultDataDir, "lumi.db");
 
 const dbHandle = openDatabase(dbPath);
 const recovered = markInterruptedExecutionsFailed(dbHandle.sqlite);
-const { app, taskScheduler } = createDaemonApp({
+const { app, taskScheduler, warmupRuntimeCatalogs } = createDaemonApp({
   sqlite: dbHandle.sqlite,
   daemonSelfUrl: `http://127.0.0.1:${port}`,
 });
 taskScheduler.start(15_000);
+// 启动 1.5s 后在后台静默预热已安装 CLI 的模型目录缓存，保证打开模型选择器秒开
+setTimeout(() => {
+  void warmupRuntimeCatalogs();
+}, 1_500).unref();
 
 const server = serve({
   fetch: app.fetch,

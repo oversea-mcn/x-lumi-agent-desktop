@@ -156,8 +156,27 @@ function fromDatetimeLocalValue(localVal: string): string | null {
   return d.toISOString();
 }
 
+export interface PublishApprovalCardAdapter {
+  get: (approvalId: string, opts?: { refresh?: boolean }) => Promise<ApprovalRecord>;
+  edit: (
+    approvalId: string,
+    payload: Partial<PublishPayload>,
+    version?: number,
+  ) => Promise<ApprovalRecord>;
+  sign: (approvalId: string, version?: number) => Promise<ApprovalRecord>;
+  reject: (approvalId: string, reason?: string, version?: number) => Promise<ApprovalRecord>;
+  retry: (approvalId: string, version?: number) => Promise<ApprovalRecord>;
+  cancelSchedule: (
+    approvalId: string,
+    opts?: { version?: number; connectionId?: string },
+  ) => Promise<ApprovalRecord>;
+  uploadCover?: (workspaceId: string, file: File) => Promise<{ url: string }>;
+}
+
 export function PublishApprovalCard({
   approvalId,
+  initialRecord,
+  adapter,
   fallbackTitle,
   hideSummary = false,
   generating = false,
@@ -166,6 +185,8 @@ export function PublishApprovalCard({
   onChange,
 }: {
   approvalId: string;
+  initialRecord?: ApprovalRecord;
+  adapter?: PublishApprovalCardAdapter;
   fallbackTitle?: string;
   hideSummary?: boolean;
   generating?: boolean;
@@ -174,8 +195,8 @@ export function PublishApprovalCard({
   onChange?: (record: ApprovalRecord) => void;
 }) {
   const caller = useCaller();
-  const [approval, setApproval] = useState<ApprovalRecord | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [approval, setApproval] = useState<ApprovalRecord | null>(initialRecord ?? null);
+  const [loading, setLoading] = useState(!initialRecord);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<"sign" | "reject" | "retry" | "save" | "cancel" | null>(null);
   const [cancellingConnId, setCancellingConnId] = useState<string | null>(null);
@@ -185,9 +206,13 @@ export function PublishApprovalCard({
   const setOpen = onControlledOpenChange ?? setInternalOpen;
 
   // 编辑草稿(仅 pending 状态可编辑)
-  const [draft, setDraft] = useState<PublishPayload | null>(null);
+  const [draft, setDraft] = useState<PublishPayload | null>(() =>
+    initialRecord ? structuredClone(initialRecord.payload) : null,
+  );
   const [dirty, setDirty] = useState(false);
-  const [activeTargetId, setActiveTargetId] = useState<string>("");
+  const [activeTargetId, setActiveTargetId] = useState<string>(
+    () => initialRecord?.payload.targets[0]?.connectionId ?? "",
+  );
   const [previewIdx, setPreviewIdx] = useState(0);
   const [newTag, setNewTag] = useState("");
   const [rejectOpen, setRejectOpen] = useState(false);
@@ -228,7 +253,9 @@ export function PublishApprovalCard({
     async (opts?: { preserveError?: boolean }) => {
       const seq = ++reqSeqRef.current;
       try {
-        const rec = await approvalsApi.get(caller, approvalId, { refresh: true });
+        const rec = adapter
+          ? await adapter.get(approvalId, { refresh: true })
+          : await approvalsApi.get(caller, approvalId, { refresh: true });
         if (!mountedRef.current || seq !== reqSeqRef.current) return;
         syncFromServer(rec);
         if (!opts?.preserveError) {
@@ -243,7 +270,7 @@ export function PublishApprovalCard({
         }
       }
     },
-    [approvalId, caller, syncFromServer],
+    [adapter, approvalId, caller, syncFromServer],
   );
 
   // 首次挂载、approvalId 原地替换、或回合从运行中变为结束时拉取权威状态(单次去重)
@@ -331,12 +358,9 @@ export function PublishApprovalCard({
     setError(null);
     try {
       const { media: _media, ...editablePayload } = draft;
-      const updated = await approvalsApi.edit(
-        caller,
-        approval.id,
-        editablePayload,
-        approval.version,
-      );
+      const updated = adapter
+        ? await adapter.edit(approval.id, editablePayload, approval.version)
+        : await approvalsApi.edit(caller, approval.id, editablePayload, approval.version);
       syncFromServer(updated);
       return updated;
     } catch (err) {
@@ -358,7 +382,9 @@ export function PublishApprovalCard({
     }
     setBusy("sign");
     try {
-      const updated = await approvalsApi.sign(caller, current.id, current.version);
+      const updated = adapter
+        ? await adapter.sign(current.id, current.version)
+        : await approvalsApi.sign(caller, current.id, current.version);
       syncFromServer(updated);
     } catch (err) {
       setError(err instanceof Error ? err.message : "签核发布失败");
@@ -373,12 +399,14 @@ export function PublishApprovalCard({
     setBusy("reject");
     setError(null);
     try {
-      const updated = await approvalsApi.reject(
-        caller,
-        approval.id,
-        rejectReason.trim() || undefined,
-        approval.version,
-      );
+      const updated = adapter
+        ? await adapter.reject(approval.id, rejectReason.trim() || undefined, approval.version)
+        : await approvalsApi.reject(
+            caller,
+            approval.id,
+            rejectReason.trim() || undefined,
+            approval.version,
+          );
       syncFromServer(updated);
       setRejectOpen(false);
       setRejectReason("");
@@ -395,7 +423,9 @@ export function PublishApprovalCard({
     setBusy("retry");
     setError(null);
     try {
-      const updated = await approvalsApi.retry(caller, approval.id, approval.version);
+      const updated = adapter
+        ? await adapter.retry(approval.id, approval.version)
+        : await approvalsApi.retry(caller, approval.id, approval.version);
       syncFromServer(updated);
     } catch (err) {
       setError(err instanceof Error ? err.message : "重新发布失败");
@@ -411,10 +441,15 @@ export function PublishApprovalCard({
     setCancellingConnId(connectionId ?? null);
     setError(null);
     try {
-      const updated = await approvalsApi.cancelSchedule(caller, approval.id, {
-        version: approval.version,
-        connectionId,
-      });
+      const updated = adapter
+        ? await adapter.cancelSchedule(approval.id, {
+            version: approval.version,
+            connectionId,
+          })
+        : await approvalsApi.cancelSchedule(caller, approval.id, {
+            version: approval.version,
+            connectionId,
+          });
       syncFromServer(updated);
       const partialFailed = updated.result?.targets?.some(
         (t) =>
@@ -529,7 +564,8 @@ export function PublishApprovalCard({
   const firstSchedule = payload.scheduleAt ?? targets.find((t) => t.scheduleAt)?.scheduleAt ?? null;
   const hasRetryableFailure =
     approval.status === "failed" &&
-    Boolean(approval.result?.targets?.some((t) => t.status === "failed"));
+    (!approval.result?.targets?.length ||
+      approval.result.targets.some((t) => t.status === "failed"));
   const canCancelStatus = approval.status === "succeeded" || approval.status === "failed";
   const hasCancellableSchedule =
     canCancelStatus &&
@@ -646,12 +682,14 @@ export function PublishApprovalCard({
     setCoverUploading(true);
     setError(null);
     try {
-      const asset = await uploadWorkspaceFile({
-        caller,
-        workspaceId: approval.workspaceId,
-        file,
-        tags: ["封面"],
-      });
+      const asset = adapter?.uploadCover
+        ? await adapter.uploadCover(approval.workspaceId, file)
+        : await uploadWorkspaceFile({
+            caller,
+            workspaceId: approval.workspaceId,
+            file,
+            tags: ["封面"],
+          });
       if (!mountedRef.current || approval.id !== approvalIdRef.current) return;
       setDraft((prev) => (prev ? { ...prev, coverUrl: asset.url } : prev));
       setDirty(true);

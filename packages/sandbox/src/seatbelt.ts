@@ -58,6 +58,8 @@ export function buildSeatbeltProfile(options: SandboxPolicyOptions): string {
     `(allow file-write* (subpath "${escapeSbplString(wsDir)}"))`,
     '(allow file-write* (subpath "/tmp"))',
     '(allow file-write* (subpath "/private/tmp"))',
+    '(allow file-write* (subpath "/var/folders"))',
+    '(allow file-write* (subpath "/private/var/folders"))',
     '(allow file-write* (subpath "/dev"))',
   ];
 
@@ -158,6 +160,7 @@ export function buildCleanChildEnv(
   return {
     PATH: hostEnv.PATH ?? "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin",
     HOME: workspaceDir,
+    TMPDIR: hostEnv.TMPDIR ?? "/tmp",
     LANG: hostEnv.LANG ?? "en_US.UTF-8",
     TERM: "dumb",
     LUMI_WORKSPACE_DIR: workspaceDir,

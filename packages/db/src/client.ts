@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   engine_kind TEXT NOT NULL DEFAULT 'pi',
   external_session_id TEXT,
   parent_session_id TEXT,
+  pinned_at INTEGER,
+  kind TEXT NOT NULL DEFAULT 'chat',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -147,7 +149,42 @@ CREATE TABLE IF NOT EXISTS scheduled_task_runs (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_runs_task ON scheduled_task_runs(task_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS local_notifications (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  task_id TEXT,
+  session_id TEXT,
+  level TEXT NOT NULL DEFAULT 'info',
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  read_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_local_notifications_ws ON local_notifications(workspace_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 `;
+
+function ensureSessionColumns(sqlite: DatabaseSync): void {
+  const existing = new Set(
+    (
+      sqlite.prepare("PRAGMA table_info(sessions)").all() as unknown as Array<{
+        name: string;
+      }>
+    ).map((r) => r.name),
+  );
+  if (!existing.has("pinned_at")) {
+    sqlite.exec("ALTER TABLE sessions ADD COLUMN pinned_at INTEGER;");
+  }
+  if (!existing.has("kind")) {
+    sqlite.exec("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat';");
+  }
+}
 
 function ensureScheduledTaskColumns(sqlite: DatabaseSync): void {
   const existing = new Set(
@@ -166,6 +203,8 @@ function ensureScheduledTaskColumns(sqlite: DatabaseSync): void {
     ["conversation_id", "TEXT"],
     ["last_error", "TEXT"],
     ["finished_at", "INTEGER"],
+    ["engine_kind", "TEXT"],
+    ["model_id", "TEXT"],
   ];
   for (const [col, def] of additions) {
     if (!existing.has(col)) {
@@ -183,6 +222,7 @@ export function openDatabase(dbPath: string): DatabaseHandle {
   sqlite.exec("PRAGMA foreign_keys = ON;");
   sqlite.exec("PRAGMA busy_timeout = 5000;");
   sqlite.exec(BOOTSTRAP_SQL);
+  ensureSessionColumns(sqlite);
   ensureScheduledTaskColumns(sqlite);
 
   return {

@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 export interface GoogleSignInResult {
   ok: boolean;
@@ -56,6 +56,10 @@ export interface LumiDesktopBridge {
   getHostStatus(): Promise<HostStatus>;
   switchHost(payload: { target: "local" | "wsl"; distro?: string | null }): Promise<HostStatus>;
   pickDirectory(): Promise<string | null>;
+  pickFiles(): Promise<string[]>;
+  pickDirectories(): Promise<string[]>;
+  getPathForFile(file: File): string;
+  revealInFolder(filePath: string): Promise<{ ok: boolean }>;
   openExternal(url: string): Promise<{ ok: boolean }>;
   signInWithGoogle(siteOrigin?: string): Promise<GoogleSignInResult>;
   cancelGoogleSignIn(): Promise<{ ok: boolean }>;
@@ -74,7 +78,7 @@ export interface LumiDesktopBridge {
   }): Promise<{ ok: boolean }>;
   saveLumipathToken(token: string): Promise<{ ok: boolean }>;
   notify(payload: { title: string; body: string }): Promise<void>;
-  setTheme(theme: "dark" | "light"): Promise<void>;
+  setTheme(theme: "dark" | "light" | "system"): Promise<void>;
   getUpdateStatus(): Promise<UpdateStatus>;
   checkForUpdates(): Promise<UpdateStatus>;
   downloadUpdate(): Promise<UpdateStatus>;
@@ -88,6 +92,16 @@ const bridge: LumiDesktopBridge = {
   getHostStatus: () => ipcRenderer.invoke("lumi:getHostStatus"),
   switchHost: (payload) => ipcRenderer.invoke("lumi:switchHost", payload),
   pickDirectory: () => ipcRenderer.invoke("lumi:pickDirectory"),
+  pickFiles: () => ipcRenderer.invoke("lumi:pickFiles"),
+  pickDirectories: () => ipcRenderer.invoke("lumi:pickDirectories"),
+  getPathForFile: (file: File) => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return "";
+    }
+  },
+  revealInFolder: (filePath: string) => ipcRenderer.invoke("lumi:revealInFolder", filePath),
   openExternal: (url) => ipcRenderer.invoke("lumi:openExternal", url),
   signInWithGoogle: (siteOrigin) => ipcRenderer.invoke("lumi:signInWithGoogle", siteOrigin),
   cancelGoogleSignIn: () => ipcRenderer.invoke("lumi:cancelGoogleSignIn"),

@@ -3,14 +3,12 @@ import { resolveExternalAuthUrl } from "./link-bridge.ts";
 
 describe("resolveExternalAuthUrl", () => {
   it("wraps LumiPath social and ads open links via siteOrigin /api/auth/link-bridge", () => {
-    const social =
-      "https://app.lumipath.cn/api/link/social/open/GGOXRLROVM6u95jVTK8atNM9RtPRd-YzgDcCQFkl_dM";
+    const social = "https://app.lumipath.cn/api/link/social/open/example-social-link-token";
     expect(resolveExternalAuthUrl(social, "https://staging.solomcn.com")).toBe(
       `https://staging.solomcn.com/api/auth/link-bridge?target=${encodeURIComponent(social)}`,
     );
 
-    const ads =
-      "https://app.lumipath.cn/api/link/ads/open/J22YebpaEJqo56qtdPurj4cZXzK_ZWvRgv_OO2EbgrI";
+    const ads = "https://app.lumipath.cn/api/link/ads/open/example-ads-link-token";
     expect(resolveExternalAuthUrl(ads, "https://www.solomcn.com")).toBe(
       `https://www.solomcn.com/api/auth/link-bridge?target=${encodeURIComponent(ads)}`,
     );

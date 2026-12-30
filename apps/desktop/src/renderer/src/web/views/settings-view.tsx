@@ -1,4 +1,5 @@
-import { Bell, KeyRound, Plug, RefreshCw, Settings2, Trash2, Users } from "lucide-react";
+import type { EngineKind, SessionRuntimeState } from "@lumi-desktop/shared";
+import { Bell, Check, KeyRound, Plug, RefreshCw, Settings2, Trash2, Users } from "lucide-react";
 import { useEffect, useState } from "react";
 import { TenantMembersCard } from "@/components/settings/tenant-members-card";
 import { WorkspaceDeliveryChannelsCard } from "@/components/settings/workspace-delivery-channels-card";
@@ -26,6 +27,14 @@ const ROLE_LABELS: Record<Me["role"], string> = {
   viewer: "只读",
 };
 
+const ENGINE_OPTIONS: ReadonlyArray<{ kind: EngineKind; label: string }> = [
+  { kind: "pi", label: "Lumi 内置" },
+  { kind: "acp-claude", label: "Claude Code" },
+  { kind: "acp-codex", label: "Codex" },
+  { kind: "acp-antigravity", label: "Antigravity" },
+  { kind: "acp-gemini", label: "Gemini CLI" },
+];
+
 export type SettingsTab = "general" | "members" | "notifications" | "env" | "mcp";
 
 export function SettingsView({
@@ -39,6 +48,10 @@ export function SettingsView({
   workspaceLimit,
   activeWorkspaceId,
   initialTab,
+  defaultRuntime,
+  availableEngines,
+  runtimeCatalogs,
+  onChangeDefaultRuntime,
   onSelectWorkspace,
   onOpenNewWorkspace,
   onOpenWorkspaceOnboarding,
@@ -57,6 +70,13 @@ export function SettingsView({
   workspaceLimit: number;
   activeWorkspaceId: string | null;
   initialTab?: SettingsTab;
+  defaultRuntime?: { engineKind: EngineKind; modelId: string | null };
+  availableEngines?: Partial<Record<EngineKind, boolean>>;
+  runtimeCatalogs?: Partial<Record<EngineKind, SessionRuntimeState>>;
+  onChangeDefaultRuntime?: (next: {
+    engineKind: EngineKind;
+    modelId: string | null;
+  }) => Promise<void> | void;
   onSelectWorkspace: (id: string) => void;
   onOpenNewWorkspace: () => void;
   onOpenWorkspaceOnboarding: (id: string) => void;
@@ -391,8 +411,75 @@ export function SettingsView({
               </Card>
             </div>
 
-            {/* 右列：当前账号 + 危险操作 */}
+            {/* 右列：默认运行时 + 当前账号 + 危险操作 */}
             <div className="space-y-4">
+              {defaultRuntime && onChangeDefaultRuntime && (
+                <Card className="rounded-xl border-border/80 shadow-sm">
+                  <CardHeader>
+                    <CardTitle>默认运行时</CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-3 text-sm">
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                      {ENGINE_OPTIONS.map((opt) => {
+                        const avail = opt.kind === "pi" || Boolean(availableEngines?.[opt.kind]);
+                        const selected = defaultRuntime.engineKind === opt.kind;
+                        return (
+                          <button
+                            key={opt.kind}
+                            type="button"
+                            disabled={!avail}
+                            onClick={() => {
+                              const cat = runtimeCatalogs?.[opt.kind];
+                              const nextModel =
+                                cat?.currentModel ?? cat?.models?.[0]?.value ?? null;
+                              void onChangeDefaultRuntime({
+                                engineKind: opt.kind,
+                                modelId: nextModel,
+                              });
+                            }}
+                            className={`flex cursor-pointer items-center justify-between gap-1.5 rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                              selected
+                                ? "border-foreground bg-muted text-foreground"
+                                : "border-border/80 bg-card text-foreground/80 hover:border-foreground/30 hover:text-foreground"
+                            }`}
+                          >
+                            <span className="truncate">{opt.label}</span>
+                            {selected && <Check className="size-3.5 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {(() => {
+                      const models = runtimeCatalogs?.[defaultRuntime.engineKind]?.models ?? [];
+                      if (models.length === 0) return null;
+                      return (
+                        <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-3">
+                          <span className="text-xs text-muted-foreground">默认模型</span>
+                          <select
+                            aria-label="默认模型"
+                            value={defaultRuntime.modelId ?? models[0]?.value ?? ""}
+                            onChange={(e) =>
+                              void onChangeDefaultRuntime({
+                                engineKind: defaultRuntime.engineKind,
+                                modelId: e.target.value || null,
+                              })
+                            }
+                            className="h-8 max-w-[240px] cursor-pointer rounded-lg border border-border bg-card px-2.5 text-xs text-foreground outline-none"
+                          >
+                            {models.map((m) => (
+                              <option key={m.value} value={m.value}>
+                                {m.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      );
+                    })()}
+                  </CardContent>
+                </Card>
+              )}
+
               <Card className="rounded-xl border-border/80 shadow-sm">
                 <CardHeader>
                   <CardTitle>当前账号</CardTitle>

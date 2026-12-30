@@ -128,15 +128,33 @@ const createTaskZod = z.object({
   intervalMinutes: z.number().int().min(10).max(43200),
 });
 
+const proposePublishTargetParams = Type.Object({
+  connectionId: Type.String({ minLength: 1 }),
+  platform: Type.String({ minLength: 1 }),
+  handle: Type.Optional(Type.String()),
+  title: Type.Optional(Type.String()),
+  body: Type.Optional(Type.String()),
+  hashtags: Type.Optional(Type.Array(Type.String())),
+  scheduleAt: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+  options: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+});
+
 const proposePublishParams = Type.Object({
-  platforms: Type.Array(Type.Union(PUBLISH_PLATFORMS.map((p) => Type.Literal(p))), {
-    minItems: 1,
-  }),
-  title: Type.String({ minLength: 1 }),
+  targets: Type.Optional(Type.Array(proposePublishTargetParams, { minItems: 1 })),
+  platforms: Type.Optional(
+    Type.Array(Type.Union(PUBLISH_PLATFORMS.map((p) => Type.Literal(p))), {
+      minItems: 1,
+    }),
+  ),
+  title: Type.Optional(Type.String()),
+  body: Type.Optional(Type.String()),
   caption: Type.Optional(Type.String()),
   mediaPaths: Type.Optional(Type.Array(Type.String())),
+  coverPath: Type.Optional(Type.String()),
   hashtags: Type.Optional(Type.Array(Type.String())),
+  scheduleAt: Type.Optional(Type.String()),
   scheduledAt: Type.Optional(Type.String()),
+  why: Type.Optional(Type.String()),
 });
 
 const proposeCommentReplyParams = Type.Object({

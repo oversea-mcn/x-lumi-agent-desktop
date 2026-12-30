@@ -76,6 +76,11 @@ export interface SkillItem {
   description: string;
 }
 
+export interface DefaultRuntimeConfig {
+  engineKind: EngineKind;
+  modelId: string | null;
+}
+
 export interface PersistedToolTrace {
   id: string;
   name: string;
@@ -99,6 +104,28 @@ export interface MessageItem {
   createdAt: number;
 }
 
+export interface LocalAttachmentItem {
+  path: string;
+  relativePath: string;
+  name: string;
+  kind: "directory" | "image" | "video" | "audio" | "subtitle" | "file";
+  isDirectory: boolean;
+  sizeBytes: number;
+}
+
+export interface LocalNotificationItem {
+  id: string;
+  tenantId: string;
+  workspaceId: string;
+  taskId: string | null;
+  conversationId: string | null;
+  level: "info" | "success" | "warn" | "error";
+  title: string;
+  body: string;
+  readAt: string | null;
+  createdAt: string;
+}
+
 export interface ApprovalItem {
   id: string;
   workspaceId: string;
@@ -113,14 +140,70 @@ export interface ApprovalItem {
     platforms?: string[];
     platform?: string;
     title?: string;
+    body?: string;
     caption?: string;
     replyText?: string;
+    authorName?: string;
+    commentAuthor?: string;
     originalComment?: string;
+    commentExcerpt?: string;
+    media?: Array<{
+      localPath?: string;
+      assetId?: string;
+      url?: string;
+      kind: "image" | "video" | "document";
+      name?: string;
+    }>;
     mediaPaths?: string[];
+    coverLocalPath?: string | null;
+    coverUrl?: string | null;
+    scheduleAt?: string | null;
+    why?: string;
     hashtags?: string[];
+    targets?: Array<{
+      connectionId: string;
+      platform: string;
+      handle?: string;
+      title?: string;
+      body?: string;
+      hashtags?: string[];
+      scheduleAt?: string | null;
+      options?: Record<string, unknown>;
+    }>;
+    preflightWarns?: Array<{
+      code: string;
+      level: "block" | "warn";
+      message: string;
+      connectionId?: string;
+      platform?: string;
+    }>;
   };
+  result?: {
+    cloudApprovalId?: string;
+    cloudStatus?: string;
+    cloudVersion?: number;
+    rejectReason?: string;
+    targets?: Array<{
+      connectionId: string;
+      platform: string;
+      handle?: string;
+      status: "succeeded" | "scheduled" | "cancelled" | "processing" | "failed" | "unconfirmed";
+      idempotencyKey: string;
+      jobId?: string;
+      scheduleJobId?: string;
+      postId?: string;
+      postUrl?: string;
+      error?: string;
+      errorCode?: string;
+      updatedAt: string;
+    }>;
+    summary?: string;
+  } | null;
   errorMessage: string | null;
+  signedBy?: string | null;
+  signedAt?: number | null;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface SocialAccountItem {
@@ -168,13 +251,18 @@ export interface LumiCloudAccount {
 }
 
 let cachedBaseUrl = "http://127.0.0.1:18700";
+let baseUrlResolved = false;
+let baseUrlResolveInFlight: Promise<string> | null = null;
 const baseUrlListeners = new Set<() => void>();
 
 function updateCachedBaseUrl(next: string): string {
-  if (next && next !== cachedBaseUrl) {
-    cachedBaseUrl = next;
-    for (const listener of baseUrlListeners) {
-      listener();
+  if (next) {
+    baseUrlResolved = true;
+    if (next !== cachedBaseUrl) {
+      cachedBaseUrl = next;
+      for (const listener of baseUrlListeners) {
+        listener();
+      }
     }
   }
   return cachedBaseUrl;
@@ -191,12 +279,18 @@ export function subscribeDaemonBaseUrl(listener: () => void): () => void {
   };
 }
 
-export async function resolveDaemonBaseUrl(): Promise<string> {
-  if (window.lumiDesktop) {
-    const next = await window.lumiDesktop.getDaemonUrl();
-    return updateCachedBaseUrl(next);
+export async function resolveDaemonBaseUrl(force = false): Promise<string> {
+  if (!window.lumiDesktop) return cachedBaseUrl;
+  if (baseUrlResolved && !force) return cachedBaseUrl;
+  if (!baseUrlResolveInFlight) {
+    baseUrlResolveInFlight = window.lumiDesktop
+      .getDaemonUrl()
+      .then((next) => updateCachedBaseUrl(next))
+      .finally(() => {
+        baseUrlResolveInFlight = null;
+      });
   }
-  return cachedBaseUrl;
+  return baseUrlResolveInFlight;
 }
 
 async function resolveBaseUrl(): Promise<string> {
@@ -204,14 +298,32 @@ async function resolveBaseUrl(): Promise<string> {
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const base = await resolveBaseUrl();
-  const res = await fetch(`${base}${path}`, {
-    ...init,
-    headers: {
-      "content-type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
+  let base = await resolveBaseUrl();
+  let res: Response;
+  try {
+    res = await fetch(`${base}${path}`, {
+      ...init,
+      headers: {
+        "content-type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch (err) {
+    // 断连时强制向主进程重新拉取/自愈活跃 Daemon 地址并重试一次
+    if (window.lumiDesktop) {
+      baseUrlResolved = false;
+      base = await resolveDaemonBaseUrl(true);
+      res = await fetch(`${base}${path}`, {
+        ...init,
+        headers: {
+          "content-type": "application/json",
+          ...(init?.headers ?? {}),
+        },
+      });
+    } else {
+      throw err;
+    }
+  }
   const data = (await res.json()) as T & { error?: string };
   if (!res.ok) {
     throw new Error(data.error ?? `请求失败 (${res.status})`);
@@ -236,7 +348,14 @@ export const daemonApi = {
     updateCachedBaseUrl(status.activeDaemonUrl);
     return status;
   },
-  getHealth: () => requestJson<DaemonHealth>("/healthz"),
+  getHealth: (refresh = false) =>
+    requestJson<DaemonHealth>(refresh ? "/healthz?refresh=1" : "/healthz"),
+  getDefaultRuntime: () => requestJson<DefaultRuntimeConfig>("/api/settings/default-runtime"),
+  setDefaultRuntime: (payload: { engineKind: EngineKind; modelId?: string | null }) =>
+    requestJson<DefaultRuntimeConfig>("/api/settings/default-runtime", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
   getLumiAccount: () => requestJson<LumiCloudAccount>("/api/lumi-account"),
   syncLumiAccount: () =>
     requestJson<LumiCloudAccount>("/api/lumi-account/sync", { method: "POST" }),
@@ -332,9 +451,9 @@ export const daemonApi = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  listWorkspaceMedia: (workspaceId: string) =>
+  listWorkspaceMedia: (workspaceId: string, refresh = false) =>
     requestJson<{ rootDir: string; items: LocalMediaItem[] }>(
-      `/api/workspaces/${workspaceId}/media`,
+      `/api/workspaces/${workspaceId}/media${refresh ? "?refresh=1" : ""}`,
     ),
   fetchLocalMediaFile: async (workspaceId: string, filePath: string, name: string) => {
     const base = await resolveDaemonBaseUrl();
@@ -422,8 +541,40 @@ export const daemonApi = {
       method: "POST",
       body: JSON.stringify({ title, engineKind }),
     }),
+  updateSession: (sessionId: string, payload: { title?: string; pinned?: boolean }) =>
+    requestJson<{ session: SessionDto }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteSession: (sessionId: string) =>
+    requestJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    }),
+  listLocalNotifications: (workspaceId: string, limit = 40) =>
+    requestJson<{ items: LocalNotificationItem[]; unreadCount: number }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/local-notifications?limit=${limit}`,
+    ),
+  markLocalNotificationRead: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/local-notifications/${encodeURIComponent(id)}/read`, {
+      method: "POST",
+    }),
+  markAllLocalNotificationsRead: (workspaceId: string) =>
+    requestJson<{ ok: boolean; updated: number }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/local-notifications/read-all`,
+      { method: "POST" },
+    ),
   listMessages: (sessionId: string) =>
     requestJson<{ messages: MessageItem[] }>(`/api/sessions/${sessionId}/messages`),
+  getRuntimeCatalog: (opts?: { refresh?: boolean; engineKind?: EngineKind }) => {
+    const qs = new URLSearchParams();
+    if (opts?.refresh) qs.set("refresh", "1");
+    if (opts?.engineKind) qs.set("engineKind", opts.engineKind);
+    const suffix = qs.size ? `?${qs}` : "";
+    return requestJson<{
+      catalogs: Partial<Record<EngineKind, SessionRuntimeState>>;
+      warming: EngineKind[];
+    }>(`/api/runtimes/catalog${suffix}`);
+  },
   getSessionRuntimeState: (sessionId: string, engineKind: EngineKind) =>
     requestJson<SessionRuntimeState>(
       `/api/sessions/${sessionId}/runtime-state?engineKind=${encodeURIComponent(engineKind)}`,
@@ -461,21 +612,98 @@ export const daemonApi = {
     requestJson<{ approvals: ApprovalItem[] }>(
       workspaceId ? `/api/approvals?workspaceId=${workspaceId}` : "/api/approvals",
     ),
+  getApproval: (id: string, opts?: { refresh?: boolean }) =>
+    requestJson<{ approval: ApprovalItem }>(
+      `/api/approvals/${encodeURIComponent(id)}${opts?.refresh === false ? "?refresh=0" : "?refresh=1"}`,
+    ),
+  editApproval: (id: string, payload: Record<string, unknown>, version?: number) =>
+    requestJson<{ approval: ApprovalItem }>(`/api/approvals/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ payload, ...(version !== undefined ? { version } : {}) }),
+    }),
   signApproval: (id: string, version: number) =>
-    requestJson<{ approval: ApprovalItem }>(`/api/approvals/${id}/sign`, {
+    requestJson<{ approval: ApprovalItem }>(`/api/approvals/${encodeURIComponent(id)}/sign`, {
       method: "POST",
       body: JSON.stringify({ version, by: "owner" }),
     }),
-  rejectApproval: (id: string, version: number) =>
-    requestJson<{ approval: ApprovalItem }>(`/api/approvals/${id}/reject`, {
+  rejectApproval: (id: string, version: number, reason?: string) =>
+    requestJson<{ approval: ApprovalItem }>(`/api/approvals/${encodeURIComponent(id)}/reject`, {
       method: "POST",
-      body: JSON.stringify({ version, by: "owner" }),
+      body: JSON.stringify({ version, by: "owner", ...(reason ? { reason } : {}) }),
+    }),
+  withdrawApproval: (id: string, version?: number, reason?: string) =>
+    requestJson<{ approval: ApprovalItem }>(`/api/approvals/${encodeURIComponent(id)}/withdraw`, {
+      method: "POST",
+      body: JSON.stringify({
+        ...(version !== undefined ? { version } : {}),
+        ...(reason ? { reason } : {}),
+      }),
     }),
   retryApproval: (id: string, version: number) =>
-    requestJson<{ approval: ApprovalItem }>(`/api/approvals/${id}/retry`, {
+    requestJson<{ approval: ApprovalItem }>(`/api/approvals/${encodeURIComponent(id)}/retry`, {
       method: "POST",
       body: JSON.stringify({ version, by: "owner" }),
     }),
+  cancelApprovalSchedule: (id: string, opts?: { connectionId?: string }) =>
+    requestJson<{ approval: ApprovalItem }>(
+      `/api/approvals/${encodeURIComponent(id)}/cancel-schedule`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...(opts?.connectionId ? { connectionId: opts.connectionId } : {}),
+        }),
+      },
+    ),
+  saveLocalCover: async (workspaceId: string, file: File) => {
+    const base = await resolveBaseUrl();
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(
+      `${base}/api/workspaces/${encodeURIComponent(workspaceId)}/media/local-cover`,
+      { method: "POST", body: form },
+    );
+    if (!res.ok) {
+      const text = await res.text();
+      let msg = text || `HTTP ${res.status}`;
+      try {
+        const parsed = JSON.parse(text) as { error?: string };
+        if (parsed.error) msg = parsed.error;
+      } catch {
+        // 保留原始文本
+      }
+      throw new Error(msg);
+    }
+    return res.json() as Promise<{ localPath: string; name: string; bytes: number }>;
+  },
+  uploadAttachment: async (workspaceId: string, file: File) => {
+    const base = await resolveBaseUrl();
+    const form = new FormData();
+    form.append("file", file, file.name || "pasted");
+    const res = await fetch(
+      `${base}/api/workspaces/${encodeURIComponent(workspaceId)}/attachments/upload`,
+      { method: "POST", body: form },
+    );
+    if (!res.ok) {
+      const text = await res.text();
+      let msg = text || `HTTP ${res.status}`;
+      try {
+        const parsed = JSON.parse(text) as { error?: string };
+        if (parsed.error) msg = parsed.error;
+      } catch {
+        // 保留原始文本
+      }
+      throw new Error(msg);
+    }
+    return res.json() as Promise<{ attachment: LocalAttachmentItem }>;
+  },
+  attachLocalPaths: (workspaceId: string, paths: string[]) =>
+    requestJson<{ attachments: LocalAttachmentItem[]; workspace: WorkspaceDto }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/attachments/attach-paths`,
+      {
+        method: "POST",
+        body: JSON.stringify({ paths }),
+      },
+    ),
   subscribeRunEvents: async (
     runId: string,
     onEvent: (event: LumiRunEvent) => void,

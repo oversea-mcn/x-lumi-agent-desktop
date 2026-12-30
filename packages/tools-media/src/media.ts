@@ -14,6 +14,16 @@ const VIDEO_EXTS = new Set([".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"]);
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic"]);
 const AUDIO_EXTS = new Set([".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"]);
 const SUBTITLE_EXTS = new Set([".srt", ".vtt", ".ass"]);
+const DOCUMENT_EXTS = new Set([
+  ".pdf",
+  ".html",
+  ".htm",
+  ".md",
+  ".markdown",
+  ".txt",
+  ".json",
+  ".csv",
+]);
 
 export function classifyMediaExt(filePath: string): LocalMediaItem["kind"] | null {
   const ext = extname(filePath).toLowerCase();
@@ -21,6 +31,7 @@ export function classifyMediaExt(filePath: string): LocalMediaItem["kind"] | nul
   if (IMAGE_EXTS.has(ext)) return "image";
   if (AUDIO_EXTS.has(ext)) return "audio";
   if (SUBTITLE_EXTS.has(ext)) return "subtitle";
+  if (DOCUMENT_EXTS.has(ext)) return "document";
   return null;
 }
 

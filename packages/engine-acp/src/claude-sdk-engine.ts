@@ -15,6 +15,11 @@ import type {
 import type { RuntimeOptionChoice, SessionRuntimeState } from "@lumi-desktop/shared";
 import { detectInstalledCliEngines } from "./detect.ts";
 import { buildCleanCliEnv, ensureSafeWorkspaceDir, normalizeMcpServerKey } from "./env-utils.ts";
+import {
+  catalogToRuntimeState,
+  getCachedEngineCatalog,
+  saveCachedEngineCatalog,
+} from "./model-catalog.ts";
 
 const FALLBACK_CLAUDE_MODELS: RuntimeOptionChoice[] = [
   { value: "default", name: "Claude Code（默认）" },
@@ -153,10 +158,17 @@ export class ClaudeSdkEngine implements LumiAgentEngine {
     string,
     { model: string | null; effort: string | null }
   >();
+  private probeInFlight: Promise<SessionRuntimeState | null> | null = null;
 
   private toRuntimeState(sessionId: string, live?: LiveClaudeSession): SessionRuntimeState {
     const desired = this.desiredConfig.get(sessionId);
-    const models = live && live.models.length > 0 ? live.models : FALLBACK_CLAUDE_MODELS;
+    const cached = getCachedEngineCatalog("acp-claude");
+    const models =
+      live && live.models.length > 0
+        ? live.models
+        : cached && cached.models.length > 0
+          ? cached.models
+          : FALLBACK_CLAUDE_MODELS;
     const used = live?.contextUsedTokens ?? 0;
     const win = live?.contextWindowTokens ?? 0;
     const percent = win > 0 ? Math.min(100, Math.round((used / win) * 100)) : 0;
@@ -164,9 +176,14 @@ export class ClaudeSdkEngine implements LumiAgentEngine {
     return {
       engineKind: "acp-claude",
       supportsSteer: false,
-      currentModel: live?.currentModel ?? desired?.model ?? models[0]?.value ?? "default",
+      currentModel:
+        live?.currentModel ??
+        desired?.model ??
+        cached?.defaultModel ??
+        models[0]?.value ??
+        "default",
       models,
-      currentEffort: live?.currentEffort ?? desired?.effort ?? "high",
+      currentEffort: live?.currentEffort ?? desired?.effort ?? cached?.defaultEffort ?? "high",
       efforts: CLAUDE_EFFORTS,
       contextUsedTokens: used,
       contextWindowTokens: win,
@@ -513,6 +530,15 @@ export class ClaudeSdkEngine implements LumiAgentEngine {
           value: m.value,
           name: m.displayName || m.value,
         }));
+        saveCachedEngineCatalog({
+          engineKind: "acp-claude",
+          supportsSteer: false,
+          models: liveSession.models,
+          efforts: CLAUDE_EFFORTS,
+          defaultModel: liveSession.models[0]?.value ?? "default",
+          defaultEffort: "high",
+          updatedAt: Date.now(),
+        });
       }
     } catch {
       // 保留默认模型列表
@@ -521,33 +547,99 @@ export class ClaudeSdkEngine implements LumiAgentEngine {
     return liveSession;
   }
 
+  async probeModelCatalog(opts?: {
+    refresh?: boolean;
+    workspaceDir?: string;
+  }): Promise<SessionRuntimeState | null> {
+    if (!opts?.refresh) {
+      const cached = getCachedEngineCatalog("acp-claude");
+      if (cached) return catalogToRuntimeState(cached);
+    }
+    if (this.probeInFlight) return this.probeInFlight;
+
+    this.probeInFlight = (async (): Promise<SessionRuntimeState | null> => {
+      const detected = await detectInstalledCliEngines({ refresh: opts?.refresh });
+      const info = detected.find((d) => d.kind === "acp-claude");
+      if (!info?.available || !info.resolvedPath) return null;
+
+      const safeCwd = ensureSafeWorkspaceDir(opts?.workspaceDir || process.cwd(), "probe");
+      const queue = createClaudeUserMessageQueue();
+      const q = query({
+        prompt: queue.messages,
+        options: {
+          pathToClaudeCodeExecutable: info.resolvedPath,
+          cwd: safeCwd,
+          env: buildCleanCliEnv(info.resolvedPath),
+          permissionMode: "bypassPermissions",
+          allowDangerouslySkipPermissions: true,
+        },
+      });
+      try {
+        const listed = await Promise.race([
+          q.supportedModels(),
+          new Promise<null>((r) => setTimeout(() => r(null), 15_000)),
+        ]);
+        const models =
+          Array.isArray(listed) && listed.length > 0
+            ? listed.map((m) => ({ value: m.value, name: m.displayName || m.value }))
+            : FALLBACK_CLAUDE_MODELS;
+        const entry = {
+          engineKind: "acp-claude" as const,
+          supportsSteer: false,
+          models,
+          efforts: CLAUDE_EFFORTS,
+          defaultModel: models[0]?.value ?? "default",
+          defaultEffort: "high",
+          updatedAt: Date.now(),
+        };
+        saveCachedEngineCatalog(entry);
+        return catalogToRuntimeState(entry);
+      } catch {
+        const cached = getCachedEngineCatalog("acp-claude");
+        return cached
+          ? catalogToRuntimeState(cached)
+          : {
+              engineKind: "acp-claude",
+              supportsSteer: false,
+              currentModel: FALLBACK_CLAUDE_MODELS[0]?.value ?? "default",
+              models: FALLBACK_CLAUDE_MODELS,
+              currentEffort: "high",
+              efforts: CLAUDE_EFFORTS,
+              contextUsedTokens: 0,
+              contextWindowTokens: 0,
+              contextPercent: 0,
+            };
+      } finally {
+        queue.close();
+        try {
+          q.close();
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+    })().finally(() => {
+      this.probeInFlight = null;
+    });
+
+    return this.probeInFlight;
+  }
+
   async getSessionRuntimeState(
     sessionId: string,
-    workspaceDir: string,
-    options?: { externalSessionId?: string | null; mcpServers?: McpHttpServerConfig[] },
+    _workspaceDir: string,
   ): Promise<SessionRuntimeState> {
     const existing = this.liveSessions.get(sessionId);
     if (existing && !existing.closed) {
       return this.toRuntimeState(sessionId, existing);
     }
-    const detected = await detectInstalledCliEngines();
-    const info = detected.find((d) => d.kind === "acp-claude");
-    if (!info?.available || !info.resolvedPath) {
-      return this.toRuntimeState(sessionId);
-    }
-    try {
-      const live = await this.getOrCreateSession(sessionId, sessionId, workspaceDir, options);
-      return this.toRuntimeState(sessionId, live);
-    } catch {
-      return this.toRuntimeState(sessionId);
-    }
+    // 绝不因查模型列表就冷启动重型 SDK 会话：直接返回持久化目录缓存或内置兜底清单
+    return this.toRuntimeState(sessionId);
   }
 
   async setSessionConfig(
     sessionId: string,
-    workspaceDir: string,
+    _workspaceDir: string,
     patch: { model?: string; effort?: string },
-    options?: { externalSessionId?: string | null; mcpServers?: McpHttpServerConfig[] },
   ): Promise<SessionRuntimeState> {
     const prev = this.desiredConfig.get(sessionId) ?? { model: "default", effort: "high" };
     const next = {
@@ -569,10 +661,8 @@ export class ClaudeSdkEngine implements LumiAgentEngine {
       return this.toRuntimeState(sessionId, existing);
     }
 
-    const live = await this.getOrCreateSession(sessionId, sessionId, workspaceDir, options).catch(
-      () => undefined,
-    );
-    return this.toRuntimeState(sessionId, live);
+    // 延迟启动：未发消息前仅记录目标配置并毫秒级返回，待 runTurn 时按此配置启动会话
+    return this.toRuntimeState(sessionId);
   }
 
   async runTurn(request: EngineRunRequest): Promise<EngineRunResult> {

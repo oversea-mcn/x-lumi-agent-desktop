@@ -1,3 +1,4 @@
+import type { EngineKind, SessionRuntimeState } from "@lumi-desktop/shared";
 import {
   ArrowLeft,
   ArrowRight,
@@ -41,6 +42,7 @@ import { Switch } from "@/components/ui/switch";
 import {
   type Caller,
   type DeliveryChannelItem,
+  deliveryChannelsApi,
   type Me,
   type TaskDeliveryChannelType,
   type TaskItem,
@@ -304,11 +306,22 @@ function triggerLabel(source: TaskRunItem["triggerSource"]): string {
   }
 }
 
+const TASK_ENGINE_LABELS: Record<string, string> = {
+  pi: "Lumi 内置",
+  "acp-claude": "Claude Code",
+  "acp-codex": "Codex",
+  "acp-antigravity": "Antigravity",
+  "acp-gemini": "Gemini CLI",
+};
+
 export function TasksView({
   identity,
   role,
   userEmail,
   workspaceId,
+  defaultRuntime,
+  availableEngines,
+  runtimeCatalogs,
   onOpenConversation,
   onStartChat: _onStartChat,
   onOpenNotificationSettings,
@@ -319,6 +332,9 @@ export function TasksView({
   role: Me["role"];
   userEmail?: string | null;
   workspaceId: string | null;
+  defaultRuntime?: { engineKind: EngineKind; modelId: string | null };
+  availableEngines?: Partial<Record<EngineKind, boolean>>;
+  runtimeCatalogs?: Partial<Record<EngineKind, SessionRuntimeState>>;
   onOpenConversation: (conversationId: string, fallbackTitle: string) => void;
   onStartChat?: (prompt: string) => void;
   onOpenNotificationSettings?: () => void;
@@ -346,12 +362,15 @@ export function TasksView({
       return;
     }
     try {
-      const taskList = await tasksApi.list(identity, workspaceId, {
-        parentId: "root",
-        limit: 200,
-      });
+      const [taskList, channels] = await Promise.all([
+        tasksApi.list(identity, workspaceId, {
+          parentId: "root",
+          limit: 200,
+        }),
+        deliveryChannelsApi.list(identity, workspaceId).catch(() => [] as DeliveryChannelItem[]),
+      ]);
       setTasks(taskList);
-      setFeishuChannels([]);
+      setFeishuChannels(channels);
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : "加载定时任务失败");
     } finally {
@@ -783,17 +802,15 @@ export function TasksView({
                                       <Play className="size-3.5" />
                                     </button>
                                   )}
-                                  {!isErr && (
-                                    <button
-                                      type="button"
-                                      onClick={() => openEdit(t)}
-                                      title="编辑任务"
-                                      aria-label={`编辑 ${t.title}`}
-                                      className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                                    >
-                                      <Pencil className="size-3.5" />
-                                    </button>
-                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => openEdit(t)}
+                                    title="编辑任务"
+                                    aria-label={`编辑 ${t.title}`}
+                                    className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                                  >
+                                    <Pencil className="size-3.5" />
+                                  </button>
                                 </div>
                                 {isTaskToggleable(t.status) && (
                                   <div className="pl-1">
@@ -869,6 +886,9 @@ export function TasksView({
           workspaceId={workspaceId}
           userEmail={userEmail}
           feishuChannels={feishuChannels}
+          defaultRuntime={defaultRuntime}
+          availableEngines={availableEngines}
+          runtimeCatalogs={runtimeCatalogs}
           editingTask={editingTask}
           preset={starterPreset}
           onOpenNotificationSettings={onOpenNotificationSettings}
@@ -1085,11 +1105,10 @@ function TaskDetailView({
           </div>
 
           {canWrite && (
-            <div className="flex items-center gap-2">
+            <div className="titlebar-no-drag flex items-center gap-2">
               {task.status !== "paused" &&
                 task.status !== "completed" &&
-                task.status !== "canceled" &&
-                !isErr && (
+                task.status !== "canceled" && (
                   <Button
                     size="sm"
                     variant="outline"
@@ -1099,7 +1118,7 @@ function TaskDetailView({
                     <Play className="size-3" /> 立即运行
                   </Button>
                 )}
-              {task.status !== "completed" && task.status !== "canceled" && !isErr && (
+              {task.status !== "completed" && task.status !== "canceled" && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -1141,6 +1160,11 @@ function TaskDetailView({
                         : "已结束"}
               </span>
               <span className="mx-0.5 h-3.5 w-px bg-border" />
+              <span className="inline-flex items-center rounded-md bg-muted/70 px-2 py-0.5 text-[11.5px] font-medium text-foreground/80">
+                {task.engineKind
+                  ? (TASK_ENGINE_LABELS[task.engineKind] ?? task.engineKind)
+                  : "默认运行时"}
+              </span>
               <span className="inline-flex items-center rounded-md bg-muted/70 px-2 py-0.5 text-[11.5px] font-medium text-foreground/80">
                 {isIsolated ? "每次独立对话" : "沿用同一对话"}
               </span>

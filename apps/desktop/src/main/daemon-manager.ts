@@ -73,7 +73,10 @@ async function probeDaemonHealth(
   expectedHostKind?: HostTarget,
 ): Promise<{ ok: boolean; hostKind?: string }> {
   try {
-    const res = await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(1500) });
+    let res = await fetch(`${url}/ping`, { signal: AbortSignal.timeout(1500) });
+    if (res.status === 404) {
+      res = await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(1500) });
+    }
     if (!res.ok) return { ok: false };
     const json = (await res.json()) as { ok?: boolean; hostKind?: string };
     if (!json.ok) return { ok: false };
@@ -114,7 +117,7 @@ export function buildWslDaemonScript(opts: WslDaemonScriptOptions): string {
 
   const lines: string[] = [
     "set -e",
-    'export PATH="$HOME/.local/bin:$HOME/.volta/bin:$HOME/.local/share/pnpm:/usr/local/bin:$PATH"',
+    'export PATH="$HOME/.local/bin:$HOME/.volta/bin:$HOME/.local/share/pnpm:$PATH:/usr/local/bin"',
     'DATA_DIR="$HOME/.local/share/lumi-desktop"',
     'RUNTIME_DIR="$DATA_DIR/runtime"',
     'LOG_FILE="$DATA_DIR/daemon.log"',
@@ -122,15 +125,16 @@ export function buildWslDaemonScript(opts: WslDaemonScriptOptions): string {
     'if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 2097152 ]; then mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || : > "$LOG_FILE"; fi',
     'exec >>"$LOG_FILE" 2>&1',
     'NODE_BIN=""',
-    'for cand in "$HOME"/.nvm/versions/node/v22*/bin/node "$HOME"/.nvm/versions/node/v23*/bin/node "$HOME"/.nvm/versions/node/v24*/bin/node "$HOME/.volta/bin/node" "$(command -v node 2>/dev/null || true)"; do',
+    'for cand in $(ls -d "$HOME"/.nvm/versions/node/v2[2-9]*/bin/node 2>/dev/null | sort -Vr) "$HOME/.volta/bin/node" "$(command -v node 2>/dev/null || true)"; do',
     '  if [ -n "$cand" ] && [ -x "$cand" ]; then NODE_BIN="$cand"; break; fi',
     "done",
     'if [ -z "$NODE_BIN" ]; then echo "[lumi-wsl] missing node 22+"; exit 1; fi',
+    'export PATH="$(dirname "$NODE_BIN"):$PATH"',
     `export LUMI_DAEMON_PORT="${opts.wslPort}"`,
     'export LUMI_DAEMON_HOST="127.0.0.1"',
   ];
 
-  // 必须在任何 exec 之前注入宿主机代理，确保打包版 daemon.mjs 与开发版 tsx 都能拿到代理配置
+  // 必须在任何 exec 之前注入代理（优先宿主机代理；未设时自动从 WSL 用户登录 Shell 如 ~/.zshrc / ~/.bashrc 继承代理）
   if (b64Proxy) {
     lines.push(
       `HOST_PROXY=$(printf '%s' '${b64Proxy}' | base64 -d)`,
@@ -139,14 +143,24 @@ export function buildWslDaemonScript(opts: WslDaemonScriptOptions): string {
       'export HTTP_PROXY="$HOST_PROXY" HTTPS_PROXY="$HOST_PROXY" http_proxy="$HOST_PROXY" https_proxy="$HOST_PROXY" NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1"',
     );
   } else {
-    lines.push('export NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1"');
+    lines.push(
+      'USER_SHELL="$SHELL"',
+      'if [ -z "$USER_SHELL" ] || [ ! -x "$USER_SHELL" ]; then USER_SHELL="/bin/bash"; fi',
+      'SHELL_PROXY=$(timeout 2 "$USER_SHELL" -ic \'if [ -n "$HTTPS_PROXY" ]; then printf "%s" "$HTTPS_PROXY"; else printf "%s" "$HTTP_PROXY"; fi\' </dev/null 2>/dev/null | tail -n 1 | tr -d "\\r\\n" || true)',
+      'if [ -n "$SHELL_PROXY" ]; then',
+      "  LUMI_GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}')",
+      '  if [ -n "$LUMI_GW" ]; then SHELL_PROXY=$(printf "%s" "$SHELL_PROXY" | sed -E "s#(https?://)(127\\.0\\.0\\.1|localhost)#\\1$LUMI_GW#"); fi',
+      '  export HTTP_PROXY="$SHELL_PROXY" HTTPS_PROXY="$SHELL_PROXY" http_proxy="$SHELL_PROXY" https_proxy="$SHELL_PROXY"',
+      "fi",
+      'export NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1"',
+    );
   }
 
-  // 同步 skills 到 WSL 原生 ext4 目录
+  // 同步 skills 到 WSL 原生 ext4 目录（仅首次或目录有变更时同步，避免每次冷启动反复跨 9p 拷贝）
   if (b64Skills) {
     lines.push(
       `SRC_SKILLS=$(printf '%s' '${b64Skills}' | base64 -d)`,
-      'if [ -d "$SRC_SKILLS" ]; then rm -rf "$RUNTIME_DIR/skills.tmp" && cp -r "$SRC_SKILLS" "$RUNTIME_DIR/skills.tmp" && rm -rf "$RUNTIME_DIR/skills" && mv "$RUNTIME_DIR/skills.tmp" "$RUNTIME_DIR/skills"; fi',
+      'if [ -d "$SRC_SKILLS" ]; then if [ ! -f "$RUNTIME_DIR/skills/.synced" ] || [ "$SRC_SKILLS" -nt "$RUNTIME_DIR/skills/.synced" ]; then rm -rf "$RUNTIME_DIR/skills.tmp" && cp -r "$SRC_SKILLS" "$RUNTIME_DIR/skills.tmp" && touch "$RUNTIME_DIR/skills.tmp/.synced" && rm -rf "$RUNTIME_DIR/skills" && mv "$RUNTIME_DIR/skills.tmp" "$RUNTIME_DIR/skills"; fi; fi',
       'if [ -d "$RUNTIME_DIR/skills" ]; then export LUMI_SKILLS_DIR="$RUNTIME_DIR/skills"; elif [ -d "$SRC_SKILLS" ]; then export LUMI_SKILLS_DIR="$SRC_SKILLS"; fi',
     );
   }
@@ -194,11 +208,13 @@ export class DaemonHostManager {
   private wslChild: ChildProcess | null = null;
   private shuttingDown = false;
   private wslStartingPromise: Promise<void> | null = null;
+  private wslEnsurePromise: Promise<boolean> | null = null;
   private activeRecoverPromise: Promise<boolean> | null = null;
   private wslRestartAttempts = 0;
   private wslRestartTimer: ReturnType<typeof setTimeout> | null = null;
   private localRestartTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private lastWslVerifiedAt = 0;
   private readonly onDaemonReady: (daemonUrl: string) => Promise<void>;
 
   constructor(
@@ -225,9 +241,15 @@ export class DaemonHostManager {
         this.wslChild && !this.wslChild.killed && this.wslChild.exitCode === null,
       );
       if (!childAlive) {
-        const current = this.wslDaemonUrl ?? `http://127.0.0.1:${WSL_DAEMON_PORT}`;
-        if (!(await probeDaemonHealth(current, "wsl")).ok) {
-          await this.ensureActiveDaemon();
+        const now = Date.now();
+        if (now - this.lastWslVerifiedAt > 15_000) {
+          const current = this.wslDaemonUrl ?? `http://127.0.0.1:${WSL_DAEMON_PORT}`;
+          if ((await probeDaemonHealth(current, "wsl")).ok) {
+            this.lastWslVerifiedAt = now;
+          } else {
+            await this.ensureActiveDaemon();
+            this.lastWslVerifiedAt = Date.now();
+          }
         }
       }
     }
@@ -544,40 +566,50 @@ export class DaemonHostManager {
   }
 
   private async ensureWslDaemon(distro: string): Promise<boolean> {
-    const directUrl = `http://127.0.0.1:${WSL_DAEMON_PORT}`;
-    let readyUrl: string | null = null;
+    if (this.wslEnsurePromise) return this.wslEnsurePromise;
 
-    if ((await probeDaemonHealth(directUrl, "wsl")).ok) {
-      readyUrl = directUrl;
-    } else if (this.wslDaemonUrl && (await probeDaemonHealth(this.wslDaemonUrl, "wsl")).ok) {
-      readyUrl = this.wslDaemonUrl;
-    } else {
-      await this.startWslNativeDaemon(distro);
-      for (let i = 0; i < 20; i += 1) {
-        if (this.shuttingDown) return false;
-        await new Promise((r) => setTimeout(r, 500));
-        if ((await probeDaemonHealth(directUrl, "wsl")).ok) {
-          readyUrl = directUrl;
-          break;
+    const task = (async () => {
+      const directUrl = `http://127.0.0.1:${WSL_DAEMON_PORT}`;
+      let readyUrl: string | null = null;
+
+      if ((await probeDaemonHealth(directUrl, "wsl")).ok) {
+        readyUrl = directUrl;
+      } else if (this.wslDaemonUrl && (await probeDaemonHealth(this.wslDaemonUrl, "wsl")).ok) {
+        readyUrl = this.wslDaemonUrl;
+      } else {
+        await this.startWslNativeDaemon(distro);
+        // WSL 冷启动可能需要 10~20 秒，留足等待窗口避免误判超时回退到 Windows
+        for (let i = 0; i < 50; i += 1) {
+          if (this.shuttingDown) return false;
+          await new Promise((r) => setTimeout(r, 500));
+          if ((await probeDaemonHealth(directUrl, "wsl")).ok) {
+            readyUrl = directUrl;
+            break;
+          }
+        }
+        if (!readyUrl && !this.shuttingDown) {
+          const bridgedUrl = await this.startWslTcpStdioBridge(distro);
+          if ((await probeDaemonHealth(bridgedUrl, "wsl")).ok) {
+            readyUrl = bridgedUrl;
+          }
         }
       }
-      if (!readyUrl && !this.shuttingDown) {
-        const bridgedUrl = await this.startWslTcpStdioBridge(distro);
-        if ((await probeDaemonHealth(bridgedUrl, "wsl")).ok) {
-          readyUrl = bridgedUrl;
-        }
+
+      if (!readyUrl) {
+        return false;
       }
-    }
 
-    if (!readyUrl) {
-      return false;
-    }
+      this.wslDaemonUrl = readyUrl;
+      this.wslRestartAttempts = 0;
+      await this.onDaemonReady(readyUrl);
+      this.startWslWatchdog();
+      return true;
+    })().finally(() => {
+      if (this.wslEnsurePromise === task) this.wslEnsurePromise = null;
+    });
 
-    this.wslDaemonUrl = readyUrl;
-    this.wslRestartAttempts = 0;
-    await this.onDaemonReady(readyUrl);
-    this.startWslWatchdog();
-    return true;
+    this.wslEnsurePromise = task;
+    return task;
   }
 
   /**

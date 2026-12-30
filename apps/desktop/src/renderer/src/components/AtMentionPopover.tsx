@@ -1,5 +1,14 @@
 import type { LocalMediaItem } from "@lumi-desktop/shared";
-import { FileText, FolderOpen, Image as ImageIcon, Loader2, Play, User, X } from "lucide-react";
+import {
+  FileText,
+  Film,
+  FolderOpen,
+  Image as ImageIcon,
+  Loader2,
+  Play,
+  User,
+  X,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { PlatformIcon } from "@/components/platform-icon";
 import {
@@ -61,12 +70,13 @@ export type MentionTab = "all" | "media" | "doc" | "account";
 
 export interface MentionOption {
   id: string;
-  kind: "media" | "doc" | "account";
+  kind: "media" | "doc" | "account" | "file" | "directory";
   label: string;
   sublabel: string;
   platform?: string;
   mediaKind?: LocalMediaItem["kind"];
   mediaItem?: LocalMediaItem;
+  sizeBytes?: number;
   insertion: string;
 }
 
@@ -267,21 +277,14 @@ export function AtMentionPopover({
                       src={mediaFileUrl(item.mediaItem)}
                       alt={item.label}
                       loading="lazy"
+                      decoding="async"
                       className="size-8 shrink-0 rounded-md border border-border/60 object-cover"
                     />
                   ) : item.kind === "media" && item.mediaItem && item.mediaKind === "video" ? (
-                    <div className="relative size-8 shrink-0 overflow-hidden rounded-md bg-foreground/90">
-                      <video
-                        src={`${mediaFileUrl(item.mediaItem)}#t=0.1`}
-                        muted
-                        playsInline
-                        preload="metadata"
-                        className="size-full object-cover"
-                      >
-                        <track kind="captions" />
-                      </video>
-                      <span className="absolute inset-0 flex items-center justify-center bg-black/25">
-                        <Play className="size-3 fill-white text-white" />
+                    <div className="relative grid size-8 shrink-0 place-items-center overflow-hidden rounded-md bg-foreground/90 text-background">
+                      <Film className="size-3.5 opacity-85" />
+                      <span className="absolute right-0.5 bottom-0.5 grid size-3.5 place-items-center rounded-full bg-background/90 text-foreground shadow-xs">
+                        <Play className="ml-0.5 size-2 fill-current" />
                       </span>
                     </div>
                   ) : (
