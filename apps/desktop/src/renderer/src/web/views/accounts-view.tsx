@@ -1256,6 +1256,17 @@ export function AccountsView({
                 )}
               </Button>
             )}
+            {linkingKey && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => cleanupRef.current?.()}
+              >
+                取消等待
+              </Button>
+            )}
           </div>
         </div>
 

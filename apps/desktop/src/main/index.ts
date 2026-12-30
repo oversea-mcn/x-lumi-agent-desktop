@@ -17,6 +17,7 @@ import {
   shell,
 } from "electron";
 import { DaemonHostManager, type HostTarget, resolveRepoRootFromMain } from "./daemon-manager.ts";
+import { resolveExternalAuthUrl } from "./link-bridge.ts";
 import { DesktopAutoUpdater } from "./updater.ts";
 
 let activeOAuthCancel: (() => void) | null = null;
@@ -477,11 +478,9 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle("lumi:openExternal", async (_ev, rawUrl: string) => {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      throw new Error("仅支持打开 http/https 链接");
-    }
-    await shell.openExternal(parsed.toString());
+    const savedOrigin = readEncryptedSecrets().lumiCloudSession?.siteOrigin;
+    const targetUrl = resolveExternalAuthUrl(rawUrl, savedOrigin);
+    await shell.openExternal(targetUrl);
     return { ok: true };
   });
 
