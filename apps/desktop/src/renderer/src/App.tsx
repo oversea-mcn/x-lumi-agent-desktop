@@ -16,6 +16,7 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  FileText,
   Film,
   FolderOpen,
   Image as ImageIcon,
@@ -31,6 +32,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PlatformIcon } from "@/components/platform-icon";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
@@ -52,7 +54,7 @@ import {
   AtMentionPopover,
   detectAtMention,
   type MentionOption,
-  replaceAtMentionToken,
+  removeAtMentionToken,
 } from "./components/AtMentionPopover.tsx";
 import { InspectorPane } from "./components/InspectorPane.tsx";
 import { LumiLogo } from "./components/LumiLogo.tsx";
@@ -215,6 +217,7 @@ export function App() {
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionMatch, setMentionMatch] = useState<AtMentionMatch | null>(null);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
+  const [attachedMentions, setAttachedMentions] = useState<MentionOption[]>([]);
   const mentionItemsRef = useRef<MentionOption[]>([]);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -871,13 +874,48 @@ export function App() {
     }
   };
 
+  const attachMentionItem = (item: MentionOption) => {
+    setAttachedMentions((prev) => (prev.some((x) => x.id === item.id) ? prev : [...prev, item]));
+    setInputText((prev) => removeAtMentionToken(prev, mentionMatch));
+    setMentionOpen(false);
+    setMentionMatch(null);
+    setMentionActiveIdx(0);
+    composerRef.current?.focus();
+  };
+
   const handleSendOrSteer = async (overrideText?: string) => {
-    const text = (overrideText ?? inputText).trim();
-    if (!text) return;
+    const rawBody = (overrideText ?? inputText).trim();
+    const mentionsToSend = overrideText ? [] : attachedMentions;
+    if (!rawBody && mentionsToSend.length === 0) return;
     setShowSkillPalette(false);
 
+    const mentionLines: string[] = [];
+    const mediaMentions = mentionsToSend.filter((m) => m.kind === "media");
+    const accountMentions = mentionsToSend.filter((m) => m.kind === "account");
+    const docMentions = mentionsToSend.filter((m) => m.kind === "doc");
+    if (mediaMentions.length > 0) {
+      mentionLines.push(`引用素材：${mediaMentions.map((m) => m.sublabel).join("、")}`);
+    }
+    if (accountMentions.length > 0) {
+      mentionLines.push(
+        `目标账号：${accountMentions.map((m) => m.insertion.replace(/^@/, "")).join("、")}`,
+      );
+    }
+    if (docMentions.length > 0) {
+      mentionLines.push(`参考文档：${docMentions.map((m) => m.sublabel).join("、")}`);
+    }
+    const text =
+      mentionLines.length > 0
+        ? rawBody
+          ? `${mentionLines.join("\n")}\n\n${rawBody}`
+          : mentionLines.join("\n")
+        : rawBody;
+
     if (activeRunId) {
-      if (!overrideText) setInputText("");
+      if (!overrideText) {
+        setInputText("");
+        setAttachedMentions([]);
+      }
       if (canSteerActiveRun) {
         try {
           await daemonApi.steerRun(activeRunId, text);
@@ -895,7 +933,10 @@ export function App() {
       return;
     }
 
-    if (!overrideText) setInputText("");
+    if (!overrideText) {
+      setInputText("");
+      setAttachedMentions([]);
+    }
     await startTurnImmediately(text);
   };
 
@@ -1307,8 +1348,60 @@ export function App() {
 
                     {messages.map((msg) => {
                       if (msg.role === "user") {
+                        const userMedia = matchMentionedMedia(msg.contentText);
                         return (
-                          <div key={msg.id} className="flex justify-end">
+                          <div key={msg.id} className="flex flex-col items-end gap-2">
+                            {userMedia.length > 0 && (
+                              <div className="flex max-w-[78%] flex-wrap justify-end gap-2">
+                                {userMedia.map((item) => {
+                                  const url = localFileUrl(item);
+                                  return (
+                                    <button
+                                      key={item.path}
+                                      type="button"
+                                      onClick={() => setInlinePreviewItem(item)}
+                                      className="group relative flex cursor-pointer items-center gap-2 overflow-hidden rounded-xl border border-border bg-card p-1.5 pr-2.5 text-left shadow-xs transition-colors hover:border-foreground/25"
+                                    >
+                                      {item.kind === "image" ? (
+                                        <img
+                                          src={url}
+                                          alt={item.name}
+                                          loading="lazy"
+                                          className="size-11 shrink-0 rounded-lg object-cover"
+                                        />
+                                      ) : item.kind === "video" ? (
+                                        <div className="relative size-11 shrink-0 overflow-hidden rounded-lg bg-foreground/90">
+                                          <video
+                                            src={`${url}#t=0.1`}
+                                            muted
+                                            playsInline
+                                            preload="metadata"
+                                            className="size-full object-cover"
+                                          >
+                                            <track kind="captions" />
+                                          </video>
+                                          <span className="absolute inset-0 flex items-center justify-center bg-black/25">
+                                            <Play className="size-3.5 fill-white text-white" />
+                                          </span>
+                                        </div>
+                                      ) : (
+                                        <span className="grid size-11 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+                                          <FileText className="size-4" />
+                                        </span>
+                                      )}
+                                      <div className="min-w-0 max-w-[160px]">
+                                        <div className="truncate text-xs font-medium text-foreground">
+                                          {item.name}
+                                        </div>
+                                        <div className="truncate font-mono text-[10px] text-muted-foreground">
+                                          {item.relativePath}
+                                        </div>
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
                             <div className="max-w-[78%] rounded-2xl bg-muted px-4 py-2.5 text-[14px] leading-relaxed text-foreground">
                               <span className="whitespace-pre-wrap">{msg.contentText}</span>
                             </div>
@@ -1572,21 +1665,15 @@ export function App() {
                     query={mentionMatch?.query ?? ""}
                     cloudWorkspaceId={selectedCloudWsId}
                     mediaItems={mediaItems}
+                    mediaFileUrl={localFileUrl}
+                    selectedIds={new Set(attachedMentions.map((m) => m.id))}
                     activeIndex={mentionActiveIdx}
                     onActiveIndexChange={setMentionActiveIdx}
                     onItemsChange={(next) => {
                       mentionItemsRef.current = next;
                       setMentionActiveIdx((idx) => (idx >= next.length ? 0 : idx));
                     }}
-                    onSelect={(item) => {
-                      setInputText((prev) =>
-                        replaceAtMentionToken(prev, mentionMatch, item.insertion),
-                      );
-                      setMentionOpen(false);
-                      setMentionMatch(null);
-                      setMentionActiveIdx(0);
-                      composerRef.current?.focus();
-                    }}
+                    onSelect={attachMentionItem}
                     onChooseLocalDir={() => {
                       setMentionOpen(false);
                       setMentionMatch(null);
@@ -1665,9 +1752,105 @@ export function App() {
                   )}
 
                   <div className="mx-auto max-w-[820px] rounded-2xl border border-border bg-card shadow-xs transition-colors focus-within:border-foreground/30">
+                    {attachedMentions.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 border-b border-border/60 px-3.5 pt-3 pb-2.5">
+                        {attachedMentions.map((att) => {
+                          if (att.kind === "media" && att.mediaItem) {
+                            const url = localFileUrl(att.mediaItem);
+                            return (
+                              <div
+                                key={att.id}
+                                className="group relative flex items-center gap-2 rounded-xl border border-border bg-muted/40 p-1.5 pr-2"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => setInlinePreviewItem(att.mediaItem ?? null)}
+                                  className="flex cursor-pointer items-center gap-2 text-left"
+                                >
+                                  {att.mediaKind === "image" ? (
+                                    <img
+                                      src={url}
+                                      alt={att.label}
+                                      className="size-10 shrink-0 rounded-lg object-cover"
+                                    />
+                                  ) : att.mediaKind === "video" ? (
+                                    <div className="relative size-10 shrink-0 overflow-hidden rounded-lg bg-foreground/90">
+                                      <video
+                                        src={`${url}#t=0.1`}
+                                        muted
+                                        playsInline
+                                        preload="metadata"
+                                        className="size-full object-cover"
+                                      >
+                                        <track kind="captions" />
+                                      </video>
+                                      <span className="absolute inset-0 flex items-center justify-center bg-black/25">
+                                        <Play className="size-3 fill-white text-white" />
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-background text-muted-foreground">
+                                      <FileText className="size-4" />
+                                    </span>
+                                  )}
+                                  <div className="min-w-0 max-w-[140px]">
+                                    <div className="truncate text-xs font-medium text-foreground">
+                                      {att.label}
+                                    </div>
+                                    <div className="truncate text-[10px] text-muted-foreground">
+                                      {att.mediaKind === "video"
+                                        ? "本地视频"
+                                        : att.mediaKind === "image"
+                                          ? "本地图片"
+                                          : "本地素材"}
+                                    </div>
+                                  </div>
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`移除 ${att.label}`}
+                                  onClick={() =>
+                                    setAttachedMentions((prev) =>
+                                      prev.filter((x) => x.id !== att.id),
+                                    )
+                                  }
+                                  className="cursor-pointer rounded-full p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
+                                >
+                                  <X className="size-3.5" />
+                                </button>
+                              </div>
+                            );
+                          }
+                          return (
+                            <span
+                              key={att.id}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs text-foreground"
+                            >
+                              {att.kind === "account" && att.platform ? (
+                                <PlatformIcon platform={att.platform} className="size-3.5" />
+                              ) : (
+                                <FileText className="size-3.5 text-muted-foreground" />
+                              )}
+                              <span className="max-w-[160px] truncate">{att.label}</span>
+                              <button
+                                type="button"
+                                aria-label={`移除 ${att.label}`}
+                                onClick={() =>
+                                  setAttachedMentions((prev) => prev.filter((x) => x.id !== att.id))
+                                }
+                                className="cursor-pointer text-muted-foreground hover:text-foreground"
+                              >
+                                <X className="size-3" />
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
                     <textarea
                       ref={composerRef}
                       rows={2}
+                      spellCheck={false}
                       value={inputText}
                       onChange={(e) => {
                         const nextVal = e.target.value;
@@ -1707,12 +1890,7 @@ export function App() {
                             const picked = list[mentionActiveIdx];
                             if (picked) {
                               e.preventDefault();
-                              setInputText((prev) =>
-                                replaceAtMentionToken(prev, mentionMatch, picked.insertion),
-                              );
-                              setMentionOpen(false);
-                              setMentionMatch(null);
-                              setMentionActiveIdx(0);
+                              attachMentionItem(picked);
                               return;
                             }
                           }
@@ -1850,7 +2028,10 @@ export function App() {
                         ) : (
                           <button
                             type="button"
-                            disabled={!selectedWorkspace || !inputText.trim()}
+                            disabled={
+                              !selectedWorkspace ||
+                              (!inputText.trim() && attachedMentions.length === 0)
+                            }
                             onClick={() => void handleSendOrSteer()}
                             title="发送"
                             className="flex size-8 cursor-pointer items-center justify-center rounded-full bg-foreground text-background transition hover:opacity-85 disabled:bg-muted disabled:text-muted-foreground"
@@ -1874,13 +2055,22 @@ export function App() {
                 onRefreshMedia={() => {
                   if (selectedWsId) void refreshWorkspaceContext(selectedWsId);
                 }}
-                onPickMediaIntoPrompt={(item) =>
-                  jumpToChatWithPrompt(
-                    inputText
-                      ? `${inputText}\n素材：${item.relativePath}`
-                      : `请处理本地素材 ${item.relativePath}：`,
-                  )
-                }
+                onPickMediaIntoPrompt={(item) => {
+                  const opt: MentionOption = {
+                    id: `media:${item.path}`,
+                    kind: "media",
+                    label: item.name,
+                    sublabel: item.relativePath,
+                    insertion: `@${item.relativePath}`,
+                    mediaKind: item.kind,
+                    mediaItem: item,
+                  };
+                  setActiveView("chat");
+                  setAttachedMentions((prev) =>
+                    prev.some((x) => x.id === opt.id) ? prev : [...prev, opt],
+                  );
+                  requestAnimationFrame(() => composerRef.current?.focus());
+                }}
               />
             )}
           </div>

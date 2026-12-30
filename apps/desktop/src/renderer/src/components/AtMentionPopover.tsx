@@ -33,6 +33,16 @@ export function detectAtMention(value: string, cursor: number): AtMentionMatch |
   return { start: atIdx, end: cursor, query };
 }
 
+export function removeAtMentionToken(value: string, range: AtMentionMatch | null): string {
+  if (!range) return value;
+  const head = value.slice(0, range.start);
+  const tail = value.slice(range.end);
+  if (head.endsWith(" ") && tail.startsWith(" ")) {
+    return head + tail.slice(1);
+  }
+  return head + tail;
+}
+
 export function replaceAtMentionToken(
   value: string,
   range: AtMentionMatch | null,
@@ -56,6 +66,7 @@ export interface MentionOption {
   sublabel: string;
   platform?: string;
   mediaKind?: LocalMediaItem["kind"];
+  mediaItem?: LocalMediaItem;
   insertion: string;
 }
 
@@ -64,6 +75,8 @@ export interface AtMentionPopoverProps {
   query: string;
   cloudWorkspaceId: string | null;
   mediaItems: LocalMediaItem[];
+  mediaFileUrl: (item: LocalMediaItem) => string;
+  selectedIds: ReadonlySet<string>;
   activeIndex: number;
   onActiveIndexChange: (index: number) => void;
   onItemsChange: (items: MentionOption[]) => void;
@@ -77,6 +90,8 @@ export function AtMentionPopover({
   query,
   cloudWorkspaceId,
   mediaItems,
+  mediaFileUrl,
+  selectedIds,
   activeIndex,
   onActiveIndexChange,
   onItemsChange,
@@ -124,6 +139,7 @@ export function AtMentionPopover({
           label: m.name,
           sublabel: m.relativePath,
           mediaKind: m.kind,
+          mediaItem: m,
           insertion: `@${m.relativePath}`,
         });
       }
@@ -246,21 +262,41 @@ export function AtMentionPopover({
                 }`}
               >
                 <div className="flex min-w-0 items-center gap-2.5">
-                  <span className="grid size-6 shrink-0 place-items-center rounded-md bg-muted/70 text-muted-foreground">
-                    {item.kind === "account" && item.platform ? (
-                      <PlatformIcon platform={item.platform} className="size-3.5" />
-                    ) : item.kind === "media" ? (
-                      item.mediaKind === "video" ? (
-                        <Play className="size-3.5" />
+                  {item.kind === "media" && item.mediaItem && item.mediaKind === "image" ? (
+                    <img
+                      src={mediaFileUrl(item.mediaItem)}
+                      alt={item.label}
+                      loading="lazy"
+                      className="size-8 shrink-0 rounded-md border border-border/60 object-cover"
+                    />
+                  ) : item.kind === "media" && item.mediaItem && item.mediaKind === "video" ? (
+                    <div className="relative size-8 shrink-0 overflow-hidden rounded-md bg-foreground/90">
+                      <video
+                        src={`${mediaFileUrl(item.mediaItem)}#t=0.1`}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        className="size-full object-cover"
+                      >
+                        <track kind="captions" />
+                      </video>
+                      <span className="absolute inset-0 flex items-center justify-center bg-black/25">
+                        <Play className="size-3 fill-white text-white" />
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="grid size-8 shrink-0 place-items-center rounded-md bg-muted/70 text-muted-foreground">
+                      {item.kind === "account" && item.platform ? (
+                        <PlatformIcon platform={item.platform} className="size-4" />
+                      ) : item.kind === "media" ? (
+                        <ImageIcon className="size-4" />
+                      ) : item.kind === "doc" ? (
+                        <FileText className="size-4" />
                       ) : (
-                        <ImageIcon className="size-3.5" />
-                      )
-                    ) : item.kind === "doc" ? (
-                      <FileText className="size-3.5" />
-                    ) : (
-                      <User className="size-3.5" />
-                    )}
-                  </span>
+                        <User className="size-4" />
+                      )}
+                    </span>
+                  )}
                   <div className="min-w-0">
                     <div className="truncate text-xs font-medium text-foreground">{item.label}</div>
                     <div className="truncate font-mono text-[11px] text-muted-foreground">
@@ -269,7 +305,13 @@ export function AtMentionPopover({
                   </div>
                 </div>
                 <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                  {item.kind === "media" ? "素材" : item.kind === "account" ? "账号" : "知识库"}
+                  {selectedIds.has(item.id)
+                    ? "已添加"
+                    : item.kind === "media"
+                      ? "素材"
+                      : item.kind === "account"
+                        ? "账号"
+                        : "知识库"}
                 </span>
               </button>
             );
