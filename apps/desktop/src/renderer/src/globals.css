@@ -51,6 +51,30 @@
   --font-mono:
     "JetBrains Mono", "Cascadia Code", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo,
     Consolas, monospace;
+  @keyframes collapsible-down {
+    from {
+      height: 0;
+    }
+    to {
+      height: var(--radix-collapsible-content-height, var(--collapsible-panel-height, auto));
+    }
+  }
+  @keyframes collapsible-up {
+    from {
+      height: var(--radix-collapsible-content-height, var(--collapsible-panel-height, auto));
+    }
+    to {
+      height: 0;
+    }
+  }
+  @keyframes aui-shimmer {
+    0% {
+      background-position: 100% 50%;
+    }
+    100% {
+      background-position: 0% 50%;
+    }
+  }
 }
 
 /* Light theme (1:1 对齐 x-lumi-agent Lumipath Design System) */
@@ -252,3 +276,25 @@ body {
 @custom-variant data-closed (
   &:where([data-state="closed"], [data-closed]:not([data-closed="false"]))
 );
+
+.aui-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    var(--muted-foreground) 0%,
+    var(--foreground) 45%,
+    var(--muted-foreground) 90%
+  );
+  background-size: 220% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: aui-shimmer 1.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aui-shimmer {
+    animation: none;
+    color: var(--muted-foreground);
+    background-image: none;
+  }
+}

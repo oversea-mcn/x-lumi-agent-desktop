@@ -5,14 +5,19 @@ import {
   FileText,
   Film,
   FolderOpen,
+  Image as ImageIcon,
   Music,
   Play,
   RefreshCw,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { resolveDaemonBaseUrl } from "../lib/daemon.ts";
+import {
+  getDaemonBaseUrlSnapshot,
+  resolveDaemonBaseUrl,
+  subscribeDaemonBaseUrl,
+} from "../lib/daemon.ts";
 
 export type InspectorTab = "media" | "approvals";
 
@@ -55,11 +60,12 @@ export function InspectorPane({
   onRefreshMedia,
   onPickMediaIntoPrompt,
 }: InspectorPaneProps) {
-  const [daemonBase, setDaemonBase] = useState("http://127.0.0.1:18700");
+  const daemonBase = useSyncExternalStore(subscribeDaemonBaseUrl, getDaemonBaseUrlSnapshot);
   const [previewItem, setPreviewItem] = useState<LocalMediaItem | null>(null);
+  const [failedThumbUrls, setFailedThumbUrls] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    void resolveDaemonBaseUrl().then(setDaemonBase);
+    void resolveDaemonBaseUrl();
   }, []);
 
   const fileUrl = (item: LocalMediaItem) => {
@@ -139,12 +145,17 @@ export function InspectorPane({
                   >
                     {item.kind === "image" ? (
                       <span className="relative grid size-10 shrink-0 place-items-center overflow-hidden rounded-lg bg-muted/70 text-muted-foreground">
-                        <img
-                          src={url}
-                          alt={item.name}
-                          loading="lazy"
-                          className="size-full object-cover"
-                        />
+                        {failedThumbUrls[url] || !url ? (
+                          <ImageIcon className="size-4 opacity-60" />
+                        ) : (
+                          <img
+                            src={url}
+                            alt={item.name}
+                            loading="lazy"
+                            onError={() => setFailedThumbUrls((prev) => ({ ...prev, [url]: true }))}
+                            className="size-full object-cover"
+                          />
+                        )}
                       </span>
                     ) : item.kind === "video" ? (
                       <span className="relative grid size-10 shrink-0 place-items-center overflow-hidden rounded-lg bg-foreground/90 text-background">

@@ -168,10 +168,33 @@ export interface LumiCloudAccount {
 }
 
 let cachedBaseUrl = "http://127.0.0.1:18700";
+const baseUrlListeners = new Set<() => void>();
+
+function updateCachedBaseUrl(next: string): string {
+  if (next && next !== cachedBaseUrl) {
+    cachedBaseUrl = next;
+    for (const listener of baseUrlListeners) {
+      listener();
+    }
+  }
+  return cachedBaseUrl;
+}
+
+export function getDaemonBaseUrlSnapshot(): string {
+  return cachedBaseUrl;
+}
+
+export function subscribeDaemonBaseUrl(listener: () => void): () => void {
+  baseUrlListeners.add(listener);
+  return () => {
+    baseUrlListeners.delete(listener);
+  };
+}
 
 export async function resolveDaemonBaseUrl(): Promise<string> {
   if (window.lumiDesktop) {
-    cachedBaseUrl = await window.lumiDesktop.getDaemonUrl();
+    const next = await window.lumiDesktop.getDaemonUrl();
+    return updateCachedBaseUrl(next);
   }
   return cachedBaseUrl;
 }
@@ -202,7 +225,7 @@ export const daemonApi = {
   getHostStatus: async (): Promise<HostStatusInfo | null> => {
     if (!window.lumiDesktop) return null;
     const status = await window.lumiDesktop.getHostStatus();
-    cachedBaseUrl = status.activeDaemonUrl;
+    updateCachedBaseUrl(status.activeDaemonUrl);
     return status;
   },
   switchHost: async (target: ExecutionTarget, distro?: string | null): Promise<HostStatusInfo> => {
@@ -210,7 +233,7 @@ export const daemonApi = {
       throw new Error("请在桌面端切换宿主环境");
     }
     const status = await window.lumiDesktop.switchHost({ target, distro });
-    cachedBaseUrl = status.activeDaemonUrl;
+    updateCachedBaseUrl(status.activeDaemonUrl);
     return status;
   },
   getHealth: () => requestJson<DaemonHealth>("/healthz"),

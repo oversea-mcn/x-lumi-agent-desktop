@@ -14,13 +14,17 @@ import {
   Sparkles,
   Upload,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { KnowledgePanel, type KnowledgePanelHandle } from "@/components/assets/knowledge-panel";
 import { SkillsPanel, type SkillsPanelHandle } from "@/components/assets/skills-panel";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { resolveDaemonBaseUrl } from "../lib/daemon.ts";
+import {
+  getDaemonBaseUrlSnapshot,
+  resolveDaemonBaseUrl,
+  subscribeDaemonBaseUrl,
+} from "../lib/daemon.ts";
 
 interface UnifiedAssetsViewProps {
   cloudWorkspaceId: string | null;
@@ -59,7 +63,7 @@ export function UnifiedAssetsView({
   const [query, setQuery] = useState("");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [previewItem, setPreviewItem] = useState<LocalMediaItem | null>(null);
-  const [daemonBase, setDaemonBase] = useState("http://127.0.0.1:18700");
+  const daemonBase = useSyncExternalStore(subscribeDaemonBaseUrl, getDaemonBaseUrlSnapshot);
 
   const [kbCount, setKbCount] = useState<number | null>(null);
   const [kbUploading, setKbUploading] = useState(false);
@@ -68,7 +72,7 @@ export function UnifiedAssetsView({
   const skillsRef = useRef<SkillsPanelHandle>(null);
 
   useEffect(() => {
-    void resolveDaemonBaseUrl().then(setDaemonBase);
+    void resolveDaemonBaseUrl();
   }, []);
 
   const filteredMedia = useMemo(() => {

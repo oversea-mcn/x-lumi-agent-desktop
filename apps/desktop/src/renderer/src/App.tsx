@@ -11,27 +11,17 @@ import type {
 import {
   ArrowUp,
   AtSign,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Download,
   FileText,
-  Film,
   FolderOpen,
-  Image as ImageIcon,
   PanelLeft,
   PanelRight,
   Play,
   Plus,
-  RefreshCw,
   Slash,
   Square,
-  Terminal,
   X,
-  XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { PlatformIcon } from "@/components/platform-icon";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -56,11 +46,11 @@ import {
   type MentionOption,
   removeAtMentionToken,
 } from "./components/AtMentionPopover.tsx";
+import { DesktopChatThread, type LiveToolTrace } from "./components/chat/DesktopChatThread.tsx";
 import { InspectorPane } from "./components/InspectorPane.tsx";
 import { LumiLogo } from "./components/LumiLogo.tsx";
 import { SettingsModal } from "./components/Modals.tsx";
 import { OnboardingWizard } from "./components/OnboardingWizard.tsx";
-import { RichText } from "./components/RichText.tsx";
 import { RuntimeModelPopover } from "./components/RuntimeModelPopover.tsx";
 import { UnifiedAssetsView } from "./components/UnifiedAssetsView.tsx";
 import { type MainViewKind, WorkspaceSidebar } from "./components/WorkspaceSidebar.tsx";
@@ -68,20 +58,15 @@ import {
   type ApprovalItem,
   type DaemonHealth,
   daemonApi,
+  getDaemonBaseUrlSnapshot,
   type HostStatusInfo,
   type LumiCloudAccount,
   type MessageItem,
   type ProviderItem,
   resolveDaemonBaseUrl,
   type SkillItem,
+  subscribeDaemonBaseUrl,
 } from "./lib/daemon.ts";
-
-interface ToolTrace {
-  id: string;
-  name: string;
-  status: "running" | "ok" | "error";
-  summary?: string;
-}
 
 const ONBOARDING_DONE_KEY = "lumi.onboarding.completed.v2";
 const THEME_KEY = "lumi.theme.v1";
@@ -160,9 +145,8 @@ export function App() {
     () => window.localStorage.getItem(ONBOARDING_DONE_KEY) !== "1",
   );
   const [onboardingStep, setOnboardingStep] = useState<1 | 2 | 3>(1);
-  const [daemonBase, setDaemonBase] = useState("http://127.0.0.1:18700");
+  const daemonBase = useSyncExternalStore(subscribeDaemonBaseUrl, getDaemonBaseUrlSnapshot);
   const [inlinePreviewItem, setInlinePreviewItem] = useState<LocalMediaItem | null>(null);
-  const [stepsExpanded, setStepsExpanded] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
 
   const [health, setHealth] = useState<DaemonHealth | null>(null);
@@ -221,14 +205,14 @@ export function App() {
   const mentionItemsRef = useRef<MentionOption[]>([]);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [activeRunStartedAtMs, setActiveRunStartedAtMs] = useState<number | undefined>(undefined);
   const [activeRunSessionId, setActiveRunSessionId] = useState<string | null>(null);
   const [activeRunEngine, setActiveRunEngine] = useState<EngineKind | null>(null);
   const [queuedPrompts, setQueuedPrompts] = useState<Array<{ id: string; text: string }>>([]);
   const queuedPromptsRef = useRef<Array<{ id: string; text: string }>>([]);
   const [streamingText, setStreamingText] = useState("");
   const [streamingThinking, setStreamingThinking] = useState("");
-  const [toolTraces, setToolTraces] = useState<ToolTrace[]>([]);
-  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [toolTraces, setToolTraces] = useState<LiveToolTrace[]>([]);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const [showSettingsModal, setShowSettingsModal] = useState(false);
@@ -239,7 +223,6 @@ export function App() {
   const [lumipathTokenDraft, setLumipathTokenDraft] = useState("");
 
   const unsubRef = useRef<(() => void) | null>(null);
-  const scrollEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -253,7 +236,7 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    void resolveDaemonBaseUrl().then(setDaemonBase);
+    void resolveDaemonBaseUrl();
   }, []);
 
   useEffect(() => {
@@ -687,12 +670,6 @@ export function App() {
     }
   };
 
-  const scrollTrigger = `${messages.length}:${streamingText.length}:${toolTraces.length}`;
-  useEffect(() => {
-    if (!scrollTrigger || activeView !== "chat") return;
-    scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [scrollTrigger, activeView]);
-
   useEffect(() => {
     const matched = providers.find((p) => p.provider === settingsProvider);
     if (matched) {
@@ -774,6 +751,7 @@ export function App() {
         wslDistro: executionTarget === "wsl" ? (wslDistro ?? undefined) : undefined,
       });
       setActiveRunId(runId);
+      setActiveRunStartedAtMs(Date.now());
       setActiveRunSessionId(targetSessionId);
       setActiveRunEngine(turnEngine);
 
@@ -1292,85 +1270,170 @@ export function App() {
                   </div>
                 )}
 
-                <div className="flex-1 overflow-y-auto px-6 pt-6 pb-8">
-                  <div className="mx-auto max-w-[820px] space-y-6">
-                    {messages.length === 0 && !activeRunId && (
-                      <div className="mt-14 space-y-6">
-                        <h2 className="text-center text-2xl font-semibold tracking-tight text-foreground">
-                          {activeCloudWorkspace
-                            ? `${activeCloudWorkspace.name}，今天做什么？`
-                            : "今天做什么？"}
-                        </h2>
+                <DesktopChatThread
+                  messages={messages}
+                  activeRunId={activeRunId}
+                  runStartedAtMs={activeRunStartedAtMs}
+                  streamingThinking={streamingThinking}
+                  streamingText={streamingText}
+                  toolTraces={toolTraces}
+                  welcomeTitle={
+                    activeCloudWorkspace
+                      ? `${activeCloudWorkspace.name}，今天做什么？`
+                      : "今天做什么？"
+                  }
+                  welcomeSubtitle="使用 @ 引用本地素材、账号或文档，/ 调用运营技能"
+                  starterCards={[
+                    {
+                      title: "改写多平台社媒文案",
+                      desc: "把核心卖点拆成 TikTok、Instagram、X 合规发布稿",
+                      prompt:
+                        "/platform_adapter 结合品牌知识库，把这份卖点改写成 TikTok、Instagram 和 X 的发布文案：",
+                    },
+                    {
+                      title: "本地视频拆解与剪辑",
+                      desc: "直接扫描本地文件夹原片并输出成片，不上传原片",
+                      prompt:
+                        "/reels_scripting 扫描本机素材目录里的视频，结合品牌知识库给出剪辑与口播方案",
+                    },
+                    {
+                      title: "合规体检 + 本机签核",
+                      desc: "检查画幅、违禁词并生成发布签核卡，签字再发",
+                      prompt: "/publishing 核对本地成片规格与违禁词，检查通过后生成待签核发布卡",
+                    },
+                    {
+                      title: "评论与数据复盘",
+                      desc: "结合账号表现给出下周高转化选题方向",
+                      prompt: "结合品牌知识库和近期账号表现，输出下周 5 条高转化短视频选题",
+                    },
+                  ]}
+                  onSelectStarterPrompt={(prompt) => setInputText(prompt)}
+                  matchMentionedMedia={matchMentionedMedia}
+                  localFileUrl={localFileUrl}
+                  onPreviewMedia={(item) => setInlinePreviewItem(item)}
+                  sessionApprovals={localApprovals.filter(
+                    (a) => a.status === "pending" || a.status === "failed",
+                  )}
+                  onApprovalAction={(apr, action) => void handleLocalApprovalAction(apr, action)}
+                  composerSlot={
+                    <div className="relative">
+                      <AtMentionPopover
+                        open={mentionOpen}
+                        query={mentionMatch?.query ?? ""}
+                        cloudWorkspaceId={selectedCloudWsId}
+                        mediaItems={mediaItems}
+                        mediaFileUrl={localFileUrl}
+                        selectedIds={new Set(attachedMentions.map((m) => m.id))}
+                        activeIndex={mentionActiveIdx}
+                        onActiveIndexChange={setMentionActiveIdx}
+                        onItemsChange={(next) => {
+                          mentionItemsRef.current = next;
+                          setMentionActiveIdx((idx) => (idx >= next.length ? 0 : idx));
+                        }}
+                        onSelect={attachMentionItem}
+                        onChooseLocalDir={() => {
+                          setMentionOpen(false);
+                          setMentionMatch(null);
+                          void handleChangeLocalDir();
+                        }}
+                        onClose={() => {
+                          setMentionOpen(false);
+                          setMentionMatch(null);
+                        }}
+                      />
 
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                          {[
-                            {
-                              title: "改写多平台社媒文案",
-                              desc: "把核心卖点拆成 TikTok、Instagram、X 合规发布稿",
-                              prompt:
-                                "/platform_adapter 结合品牌知识库，把这份卖点改写成 TikTok、Instagram 和 X 的发布文案：",
-                            },
-                            {
-                              title: "本地视频拆解与剪辑",
-                              desc: "直接扫描本地文件夹原片并输出成片，不上传原片",
-                              prompt:
-                                "/reels_scripting 扫描本机素材目录里的视频，结合品牌知识库给出剪辑与口播方案",
-                            },
-                            {
-                              title: "合规体检 + 本机签核",
-                              desc: "检查画幅、违禁词并生成发布签核卡，签字再发",
-                              prompt:
-                                "/publishing 核对本地成片规格与违禁词，检查通过后生成待签核发布卡",
-                            },
-                            {
-                              title: "评论与数据复盘",
-                              desc: "结合账号表现给出下周高转化选题方向",
-                              prompt: "结合品牌知识库和近期账号表现，输出下周 5 条高转化短视频选题",
-                            },
-                          ].map((card) => (
+                      {skillPopupOpen && !mentionOpen && (
+                        <div className="mx-auto mb-2 max-w-[820px] overflow-hidden rounded-xl border border-border bg-popover shadow-lg">
+                          <div className="flex items-center justify-between border-b border-border px-3.5 py-2 text-[11px] text-muted-foreground">
+                            <span>运营技能</span>
                             <button
-                              key={card.title}
                               type="button"
-                              onClick={() => setInputText(card.prompt)}
-                              className="soft-card group flex cursor-pointer flex-col justify-between border border-border p-4 text-left transition-colors hover:border-foreground/25"
+                              onClick={() => setShowSkillPalette(false)}
+                              className="cursor-pointer text-muted-foreground hover:text-foreground"
                             >
-                              <span className="text-[13px] font-semibold text-foreground">
-                                {card.title}
-                              </span>
-                              <span className="mt-1 text-xs text-muted-foreground">
-                                {card.desc}
-                              </span>
+                              <X className="size-3.5" />
                             </button>
+                          </div>
+                          <div className="max-h-56 divide-y divide-border/60 overflow-y-auto">
+                            {filteredSkills.map((sk) => (
+                              <button
+                                key={sk.name}
+                                type="button"
+                                onClick={() => {
+                                  setInputText(`/${sk.name} `);
+                                  setShowSkillPalette(false);
+                                }}
+                                className="flex w-full cursor-pointer items-start justify-between gap-3 px-3.5 py-2 text-left transition-colors hover:bg-muted"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-mono text-xs font-semibold text-tide">
+                                    /{sk.name}
+                                  </div>
+                                  <div className="mt-0.5 line-clamp-1 text-[11.5px] text-muted-foreground">
+                                    {sk.description}
+                                  </div>
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {queuedPrompts.length > 0 && (
+                        <div className="mx-auto mb-2 max-w-[820px] space-y-1">
+                          {queuedPrompts.map((item, idx) => (
+                            <div
+                              key={item.id}
+                              className="flex items-center justify-between gap-2 rounded-xl border border-border bg-muted/50 px-3.5 py-1.5 text-xs"
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span className="shrink-0 rounded bg-background px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                  排队 {idx + 1}
+                                </span>
+                                <span className="truncate text-foreground">{item.text}</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = queuedPromptsRef.current.filter(
+                                    (q) => q.id !== item.id,
+                                  );
+                                  queuedPromptsRef.current = next;
+                                  setQueuedPrompts(next);
+                                }}
+                                className="shrink-0 cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                              >
+                                <X className="size-3" />
+                              </button>
+                            </div>
                           ))}
                         </div>
-                      </div>
-                    )}
+                      )}
 
-                    {messages.map((msg) => {
-                      if (msg.role === "user") {
-                        const userMedia = matchMentionedMedia(msg.contentText);
-                        return (
-                          <div key={msg.id} className="flex flex-col items-end gap-2">
-                            {userMedia.length > 0 && (
-                              <div className="flex max-w-[78%] flex-wrap justify-end gap-2">
-                                {userMedia.map((item) => {
-                                  const url = localFileUrl(item);
-                                  return (
+                      <div className="mx-auto max-w-[820px] rounded-2xl border border-border bg-card shadow-xs transition-colors focus-within:border-foreground/30">
+                        {attachedMentions.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-2 border-b border-border/60 px-3.5 pt-3 pb-2.5">
+                            {attachedMentions.map((att) => {
+                              if (att.kind === "media" && att.mediaItem) {
+                                const url = localFileUrl(att.mediaItem);
+                                return (
+                                  <div
+                                    key={att.id}
+                                    className="group relative flex items-center gap-2 rounded-xl border border-border bg-muted/40 p-1.5 pr-2"
+                                  >
                                     <button
-                                      key={item.path}
                                       type="button"
-                                      onClick={() => setInlinePreviewItem(item)}
-                                      className="group relative flex cursor-pointer items-center gap-2 overflow-hidden rounded-xl border border-border bg-card p-1.5 pr-2.5 text-left shadow-xs transition-colors hover:border-foreground/25"
+                                      onClick={() => setInlinePreviewItem(att.mediaItem ?? null)}
+                                      className="flex cursor-pointer items-center gap-2 text-left"
                                     >
-                                      {item.kind === "image" ? (
+                                      {att.mediaKind === "image" ? (
                                         <img
                                           src={url}
-                                          alt={item.name}
-                                          loading="lazy"
-                                          className="size-11 shrink-0 rounded-lg object-cover"
+                                          alt={att.label}
+                                          className="size-10 shrink-0 rounded-lg object-cover"
                                         />
-                                      ) : item.kind === "video" ? (
-                                        <div className="relative size-11 shrink-0 overflow-hidden rounded-lg bg-foreground/90">
+                                      ) : att.mediaKind === "video" ? (
+                                        <div className="relative size-10 shrink-0 overflow-hidden rounded-lg bg-foreground/90">
                                           <video
                                             src={`${url}#t=0.1`}
                                             muted
@@ -1381,668 +1444,268 @@ export function App() {
                                             <track kind="captions" />
                                           </video>
                                           <span className="absolute inset-0 flex items-center justify-center bg-black/25">
-                                            <Play className="size-3.5 fill-white text-white" />
+                                            <Play className="size-3 fill-white text-white" />
                                           </span>
                                         </div>
                                       ) : (
-                                        <span className="grid size-11 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+                                        <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-background text-muted-foreground">
                                           <FileText className="size-4" />
                                         </span>
                                       )}
-                                      <div className="min-w-0 max-w-[160px]">
+                                      <div className="min-w-0 max-w-[140px]">
                                         <div className="truncate text-xs font-medium text-foreground">
-                                          {item.name}
+                                          {att.label}
                                         </div>
-                                        <div className="truncate font-mono text-[10px] text-muted-foreground">
-                                          {item.relativePath}
+                                        <div className="truncate text-[10px] text-muted-foreground">
+                                          {att.mediaKind === "video"
+                                            ? "本地视频"
+                                            : att.mediaKind === "image"
+                                              ? "本地图片"
+                                              : "本地素材"}
                                         </div>
                                       </div>
                                     </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-                            <div className="max-w-[78%] rounded-2xl bg-muted px-4 py-2.5 text-[14px] leading-relaxed text-foreground">
-                              <span className="whitespace-pre-wrap">{msg.contentText}</span>
-                            </div>
-                          </div>
-                        );
-                      }
-                      const mentionedMedia = matchMentionedMedia(msg.contentText);
-                      const persistedThinking =
-                        typeof msg.meta?.thinking === "string" && msg.meta.thinking.trim()
-                          ? msg.meta.thinking
-                          : null;
-                      const persistedTools = Array.isArray(msg.meta?.toolTraces)
-                        ? msg.meta.toolTraces
-                        : [];
-                      return (
-                        <div key={msg.id} className="space-y-2.5">
-                          {persistedThinking && (
-                            <details className="rounded-lg border border-border/70 bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
-                              <summary className="cursor-pointer select-none font-medium text-foreground/80">
-                                思考过程
-                              </summary>
-                              <p className="mt-1.5 whitespace-pre-wrap leading-relaxed">
-                                {persistedThinking}
-                              </p>
-                            </details>
-                          )}
-                          {persistedTools.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5">
-                              {persistedTools.map((t) => (
-                                <span
-                                  key={t.id}
-                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${
-                                    t.status === "error"
-                                      ? "border-[var(--status-err-fg)]/30 bg-[var(--status-err-bg)] text-[var(--status-err-fg)]"
-                                      : "border-border bg-muted/40 text-muted-foreground"
-                                  }`}
-                                >
-                                  <span>{t.status === "error" ? "✕" : "✓"}</span>
-                                  <span className="max-w-[260px] truncate">{t.name}</span>
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                          <RichText text={msg.contentText} />
-                          {mentionedMedia.length > 0 && (
-                            <div className="flex flex-wrap gap-2.5 pt-1">
-                              {mentionedMedia.map((item) => {
-                                const url = localFileUrl(item);
-                                return (
-                                  <div
-                                    key={item.path}
-                                    className="soft-card flex w-full items-center gap-2.5 overflow-hidden border border-border p-2 transition-colors hover:border-foreground/20 sm:w-[252px]"
-                                  >
                                     <button
                                       type="button"
-                                      onClick={() => setInlinePreviewItem(item)}
-                                      className="group flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
+                                      aria-label={`移除 ${att.label}`}
+                                      onClick={() =>
+                                        setAttachedMentions((prev) =>
+                                          prev.filter((x) => x.id !== att.id),
+                                        )
+                                      }
+                                      className="cursor-pointer rounded-full p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
                                     >
-                                      <div className="relative h-14 w-16 shrink-0 overflow-hidden rounded-lg bg-foreground/90">
-                                        {item.kind === "image" ? (
-                                          <img
-                                            src={url}
-                                            alt={item.name}
-                                            loading="lazy"
-                                            className="size-full object-cover"
-                                          />
-                                        ) : (
-                                          <>
-                                            <video
-                                              src={`${url}#t=0.1`}
-                                              muted
-                                              playsInline
-                                              preload="metadata"
-                                              className="size-full object-cover"
-                                            >
-                                              <track kind="captions" />
-                                            </video>
-                                            <span className="absolute inset-0 flex items-center justify-center">
-                                              <span className="grid size-6 place-items-center rounded-full bg-background/85 text-foreground shadow-xs">
-                                                <Play className="ml-0.5 size-3 fill-current" />
-                                              </span>
-                                            </span>
-                                          </>
-                                        )}
-                                      </div>
-                                      <div className="min-w-0 flex-1">
-                                        <div className="truncate text-xs font-medium text-foreground">
-                                          {item.name}
-                                        </div>
-                                        <div className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground">
-                                          {item.kind === "video" ? (
-                                            <Film className="size-3 shrink-0 text-tide" />
-                                          ) : (
-                                            <ImageIcon className="size-3 shrink-0 text-harbor" />
-                                          )}
-                                          <span>点击预览</span>
-                                        </div>
-                                      </div>
+                                      <X className="size-3.5" />
                                     </button>
-                                    <a
-                                      href={url}
-                                      download={item.name}
-                                      title="另存为"
-                                      className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
-                                    >
-                                      <Download className="size-4" />
-                                    </a>
                                   </div>
                                 );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-
-                    {/* 运行态：1:1 还原截图「✓ 思考并完成了 N 个步骤 >」折叠样式 */}
-                    {activeRunId && (
-                      <div className="space-y-3">
-                        <button
-                          type="button"
-                          onClick={() => setStepsExpanded((v) => !v)}
-                          className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
-                        >
-                          <Check className="size-3.5 text-[var(--status-ok-fg)]" />
-                          <span>
-                            {toolTraces.length > 0
-                              ? `思考并执行 ${toolTraces.length} 个步骤`
-                              : "正在思考…"}
-                          </span>
-                          {stepsExpanded ? (
-                            <ChevronDown className="size-3.5" />
-                          ) : (
-                            <ChevronRight className="size-3.5" />
-                          )}
-                        </button>
-
-                        {stepsExpanded && (
-                          <div className="space-y-2 rounded-xl border border-border/80 bg-muted/40 p-3 text-xs">
-                            {streamingThinking && (
-                              <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-muted-foreground">
-                                {streamingThinking}
-                              </pre>
-                            )}
-                            {toolTraces.map((t) => {
-                              const expanded = Boolean(expandedTools[t.id]);
+                              }
                               return (
-                                <div key={t.id} className="rounded-lg border border-border bg-card">
+                                <span
+                                  key={att.id}
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs text-foreground"
+                                >
+                                  {att.kind === "account" && att.platform ? (
+                                    <PlatformIcon platform={att.platform} className="size-3.5" />
+                                  ) : (
+                                    <FileText className="size-3.5 text-muted-foreground" />
+                                  )}
+                                  <span className="max-w-[160px] truncate">{att.label}</span>
                                   <button
                                     type="button"
+                                    aria-label={`移除 ${att.label}`}
                                     onClick={() =>
-                                      setExpandedTools((prev) => ({
-                                        ...prev,
-                                        [t.id]: !prev[t.id],
-                                      }))
+                                      setAttachedMentions((prev) =>
+                                        prev.filter((x) => x.id !== att.id),
+                                      )
                                     }
-                                    className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left"
+                                    className="cursor-pointer text-muted-foreground hover:text-foreground"
                                   >
-                                    <span className="flex items-center gap-2 font-mono text-[11.5px]">
-                                      <Terminal className="size-3.5 text-tide" />
-                                      <span className="font-medium text-foreground">{t.name}</span>
-                                    </span>
-                                    <span className="text-[11px] text-muted-foreground">
-                                      {t.status === "running" ? "执行中…" : "完成"}
-                                    </span>
+                                    <X className="size-3" />
                                   </button>
-                                  {expanded && t.summary && (
-                                    <pre className="max-h-36 overflow-auto border-t border-border px-3 py-2 font-mono text-[11px] text-muted-foreground whitespace-pre-wrap">
-                                      {t.summary}
-                                    </pre>
-                                  )}
-                                </div>
+                                </span>
                               );
                             })}
                           </div>
                         )}
-
-                        {streamingText && <RichText text={streamingText} />}
-                      </div>
-                    )}
-
-                    {/* 本机待签核发布卡（全部留在本地，只有签字发布这一步才上传并外发） */}
-                    {localApprovals.filter((a) => a.status === "pending" || a.status === "failed")
-                      .length > 0 && (
-                      <div className="space-y-3 pt-2">
-                        {localApprovals
-                          .filter((a) => a.status === "pending" || a.status === "failed")
-                          .map((card) => (
-                            <div
-                              key={card.id}
-                              className="soft-card space-y-2.5 border border-border p-4"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-sm font-semibold text-foreground">
-                                  {card.summary}
-                                </span>
-                                <span
-                                  className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                                    card.status === "pending"
-                                      ? "bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)]"
-                                      : "bg-[var(--status-err-bg)] text-[var(--status-err-fg)]"
-                                  }`}
-                                >
-                                  {card.status === "pending" ? "待签核" : "发布失败"}
-                                </span>
-                              </div>
-                              {card.frozenPayload.caption && (
-                                <p className="whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">
-                                  {card.frozenPayload.caption}
-                                </p>
-                              )}
-                              {card.errorMessage && (
-                                <div className="rounded-lg bg-[var(--status-err-bg)] px-3 py-2 text-xs text-[var(--status-err-fg)]">
-                                  {card.errorMessage}
-                                </div>
-                              )}
-                              <div className="flex items-center gap-2 pt-1">
-                                {card.status === "pending" ? (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleLocalApprovalAction(card, "sign")}
-                                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-beacon px-3.5 py-1.5 text-xs font-semibold text-white hover:opacity-90"
-                                    >
-                                      <CheckCircle2 className="size-3.5" />
-                                      签字发布
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleLocalApprovalAction(card, "reject")}
-                                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
-                                    >
-                                      <XCircle className="size-3.5" />
-                                      拒绝
-                                    </button>
-                                  </>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleLocalApprovalAction(card, "retry")}
-                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-beacon px-3.5 py-1.5 text-xs font-semibold text-white hover:opacity-90"
-                                  >
-                                    <RefreshCw className="size-3.5" />
-                                    人工确认后重试
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          ))}
-                      </div>
-                    )}
-
-                    <div ref={scrollEndRef} />
-                  </div>
-                </div>
-
-                {/* 底部输入框（1:1 还原截图纯白圆角卡片 + 左下 @引用 /技能 + 右下运行时与发送） */}
-                <div className="relative shrink-0 bg-card px-6 pt-2 pb-5">
-                  <AtMentionPopover
-                    open={mentionOpen}
-                    query={mentionMatch?.query ?? ""}
-                    cloudWorkspaceId={selectedCloudWsId}
-                    mediaItems={mediaItems}
-                    mediaFileUrl={localFileUrl}
-                    selectedIds={new Set(attachedMentions.map((m) => m.id))}
-                    activeIndex={mentionActiveIdx}
-                    onActiveIndexChange={setMentionActiveIdx}
-                    onItemsChange={(next) => {
-                      mentionItemsRef.current = next;
-                      setMentionActiveIdx((idx) => (idx >= next.length ? 0 : idx));
-                    }}
-                    onSelect={attachMentionItem}
-                    onChooseLocalDir={() => {
-                      setMentionOpen(false);
-                      setMentionMatch(null);
-                      void handleChangeLocalDir();
-                    }}
-                    onClose={() => {
-                      setMentionOpen(false);
-                      setMentionMatch(null);
-                    }}
-                  />
-
-                  {skillPopupOpen && !mentionOpen && (
-                    <div className="mx-auto mb-2 max-w-[820px] overflow-hidden rounded-xl border border-border bg-popover shadow-lg">
-                      <div className="flex items-center justify-between border-b border-border px-3.5 py-2 text-[11px] text-muted-foreground">
-                        <span>运营技能</span>
-                        <button
-                          type="button"
-                          onClick={() => setShowSkillPalette(false)}
-                          className="cursor-pointer text-muted-foreground hover:text-foreground"
-                        >
-                          <X className="size-3.5" />
-                        </button>
-                      </div>
-                      <div className="max-h-56 divide-y divide-border/60 overflow-y-auto">
-                        {filteredSkills.map((sk) => (
-                          <button
-                            key={sk.name}
-                            type="button"
-                            onClick={() => {
-                              setInputText(`/${sk.name} `);
-                              setShowSkillPalette(false);
-                            }}
-                            className="flex w-full cursor-pointer items-start justify-between gap-3 px-3.5 py-2 text-left transition-colors hover:bg-muted"
-                          >
-                            <div className="min-w-0">
-                              <div className="font-mono text-xs font-semibold text-tide">
-                                /{sk.name}
-                              </div>
-                              <div className="mt-0.5 line-clamp-1 text-[11.5px] text-muted-foreground">
-                                {sk.description}
-                              </div>
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {queuedPrompts.length > 0 && (
-                    <div className="mx-auto mb-2 max-w-[820px] space-y-1">
-                      {queuedPrompts.map((item, idx) => (
-                        <div
-                          key={item.id}
-                          className="flex items-center justify-between gap-2 rounded-xl border border-border bg-muted/50 px-3.5 py-1.5 text-xs"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span className="shrink-0 rounded bg-background px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                              排队 {idx + 1}
-                            </span>
-                            <span className="truncate text-foreground">{item.text}</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const next = queuedPromptsRef.current.filter((q) => q.id !== item.id);
-                              queuedPromptsRef.current = next;
-                              setQueuedPrompts(next);
-                            }}
-                            className="shrink-0 cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-                          >
-                            <X className="size-3" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="mx-auto max-w-[820px] rounded-2xl border border-border bg-card shadow-xs transition-colors focus-within:border-foreground/30">
-                    {attachedMentions.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-2 border-b border-border/60 px-3.5 pt-3 pb-2.5">
-                        {attachedMentions.map((att) => {
-                          if (att.kind === "media" && att.mediaItem) {
-                            const url = localFileUrl(att.mediaItem);
-                            return (
-                              <div
-                                key={att.id}
-                                className="group relative flex items-center gap-2 rounded-xl border border-border bg-muted/40 p-1.5 pr-2"
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => setInlinePreviewItem(att.mediaItem ?? null)}
-                                  className="flex cursor-pointer items-center gap-2 text-left"
-                                >
-                                  {att.mediaKind === "image" ? (
-                                    <img
-                                      src={url}
-                                      alt={att.label}
-                                      className="size-10 shrink-0 rounded-lg object-cover"
-                                    />
-                                  ) : att.mediaKind === "video" ? (
-                                    <div className="relative size-10 shrink-0 overflow-hidden rounded-lg bg-foreground/90">
-                                      <video
-                                        src={`${url}#t=0.1`}
-                                        muted
-                                        playsInline
-                                        preload="metadata"
-                                        className="size-full object-cover"
-                                      >
-                                        <track kind="captions" />
-                                      </video>
-                                      <span className="absolute inset-0 flex items-center justify-center bg-black/25">
-                                        <Play className="size-3 fill-white text-white" />
-                                      </span>
-                                    </div>
-                                  ) : (
-                                    <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-background text-muted-foreground">
-                                      <FileText className="size-4" />
-                                    </span>
-                                  )}
-                                  <div className="min-w-0 max-w-[140px]">
-                                    <div className="truncate text-xs font-medium text-foreground">
-                                      {att.label}
-                                    </div>
-                                    <div className="truncate text-[10px] text-muted-foreground">
-                                      {att.mediaKind === "video"
-                                        ? "本地视频"
-                                        : att.mediaKind === "image"
-                                          ? "本地图片"
-                                          : "本地素材"}
-                                    </div>
-                                  </div>
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label={`移除 ${att.label}`}
-                                  onClick={() =>
-                                    setAttachedMentions((prev) =>
-                                      prev.filter((x) => x.id !== att.id),
-                                    )
-                                  }
-                                  className="cursor-pointer rounded-full p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
-                                >
-                                  <X className="size-3.5" />
-                                </button>
-                              </div>
+                        <textarea
+                          ref={composerRef}
+                          rows={2}
+                          spellCheck={false}
+                          value={inputText}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            setInputText(nextVal);
+                            const matched = detectAtMention(
+                              nextVal,
+                              e.target.selectionStart ?? nextVal.length,
                             );
-                          }
-                          return (
-                            <span
-                              key={att.id}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs text-foreground"
-                            >
-                              {att.kind === "account" && att.platform ? (
-                                <PlatformIcon platform={att.platform} className="size-3.5" />
-                              ) : (
-                                <FileText className="size-3.5 text-muted-foreground" />
-                              )}
-                              <span className="max-w-[160px] truncate">{att.label}</span>
-                              <button
-                                type="button"
-                                aria-label={`移除 ${att.label}`}
-                                onClick={() =>
-                                  setAttachedMentions((prev) => prev.filter((x) => x.id !== att.id))
+                            if (matched) {
+                              setMentionMatch(matched);
+                              setMentionOpen(true);
+                              setMentionActiveIdx(0);
+                              setShowSkillPalette(false);
+                            } else if (mentionMatch) {
+                              setMentionMatch(null);
+                              setMentionOpen(false);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (mentionOpen) {
+                              const list = mentionItemsRef.current;
+                              if (e.key === "ArrowDown") {
+                                e.preventDefault();
+                                if (list.length > 0) {
+                                  setMentionActiveIdx((i) => (i + 1) % list.length);
                                 }
-                                className="cursor-pointer text-muted-foreground hover:text-foreground"
-                              >
-                                <X className="size-3" />
-                              </button>
-                            </span>
-                          );
-                        })}
-                      </div>
-                    )}
-                    <textarea
-                      ref={composerRef}
-                      rows={2}
-                      spellCheck={false}
-                      value={inputText}
-                      onChange={(e) => {
-                        const nextVal = e.target.value;
-                        setInputText(nextVal);
-                        const matched = detectAtMention(
-                          nextVal,
-                          e.target.selectionStart ?? nextVal.length,
-                        );
-                        if (matched) {
-                          setMentionMatch(matched);
-                          setMentionOpen(true);
-                          setMentionActiveIdx(0);
-                          setShowSkillPalette(false);
-                        } else if (mentionMatch) {
-                          setMentionMatch(null);
-                          setMentionOpen(false);
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (mentionOpen) {
-                          const list = mentionItemsRef.current;
-                          if (e.key === "ArrowDown") {
-                            e.preventDefault();
-                            if (list.length > 0) {
-                              setMentionActiveIdx((i) => (i + 1) % list.length);
+                                return;
+                              }
+                              if (e.key === "ArrowUp") {
+                                e.preventDefault();
+                                if (list.length > 0) {
+                                  setMentionActiveIdx((i) => (i - 1 + list.length) % list.length);
+                                }
+                                return;
+                              }
+                              if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+                                const picked = list[mentionActiveIdx];
+                                if (picked) {
+                                  e.preventDefault();
+                                  attachMentionItem(picked);
+                                  return;
+                                }
+                              }
+                              if (e.key === "Escape") {
+                                e.preventDefault();
+                                setMentionOpen(false);
+                                setMentionMatch(null);
+                                return;
+                              }
                             }
-                            return;
-                          }
-                          if (e.key === "ArrowUp") {
-                            e.preventDefault();
-                            if (list.length > 0) {
-                              setMentionActiveIdx((i) => (i - 1 + list.length) % list.length);
-                            }
-                            return;
-                          }
-                          if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
-                            const picked = list[mentionActiveIdx];
-                            if (picked) {
+                            if (e.key === "Escape") {
+                              setShowSkillPalette(false);
+                            } else if (e.key === "Enter" && !e.shiftKey) {
                               e.preventDefault();
-                              attachMentionItem(picked);
-                              return;
+                              setMentionOpen(false);
+                              setMentionMatch(null);
+                              void handleSendOrSteer();
                             }
-                          }
-                          if (e.key === "Escape") {
-                            e.preventDefault();
-                            setMentionOpen(false);
-                            setMentionMatch(null);
-                            return;
-                          }
-                        }
-                        if (e.key === "Escape") {
-                          setShowSkillPalette(false);
-                        } else if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          setMentionOpen(false);
-                          setMentionMatch(null);
-                          void handleSendOrSteer();
-                        }
-                      }}
-                      placeholder={
-                        !selectedWorkspace
-                          ? "请先登录 Lumi 同步品牌空间"
-                          : activeRunId
-                            ? canSteerActiveRun
-                              ? "输入新要求，按 Enter 插话"
-                              : "输入下一条消息，完成后自动发送"
-                            : "输入你的运营需求，支持 @ 引用素材或 / 调用技能…"
-                      }
-                      disabled={!selectedWorkspace}
-                      className="w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 outline-none disabled:opacity-50"
-                    />
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-1 pb-2.5">
-                      <div className="flex items-center gap-1 text-xs text-muted-foreground">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowSkillPalette(false);
-                            setMentionMatch(null);
-                            setMentionActiveIdx(0);
-                            setMentionOpen((v) => !v);
-                            composerRef.current?.focus();
                           }}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-muted hover:text-foreground"
-                        >
-                          <AtSign className="size-3.5" />
-                          <span>引用</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setShowSkillPalette((v) => !v)}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-muted hover:text-foreground"
-                        >
-                          <Slash className="size-3.5" />
-                          <span>技能</span>
-                        </button>
-                        {selectedWorkspace && (
-                          <button
-                            type="button"
-                            onClick={() => void handleChangeLocalDir()}
-                            title={`更换本地素材文件夹（当前：${selectedWorkspace.rootDir}）`}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-muted hover:text-foreground"
-                          >
-                            <Plus className="size-3.5" />
-                            <FolderOpen className="size-3.5" />
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
-                        <RuntimeModelPopover
-                          activeEngine={activeEngine}
-                          activePiModelId={activeModelId}
-                          health={health}
-                          runtimeState={runtimeState}
-                          loadingRuntimeState={loadingRuntimeState}
-                          onSelectEngine={(eng) => setActiveEngine(eng)}
-                          onSelectModel={(eng, model) =>
-                            void handleUpdateRuntimeOption(eng, { model })
+                          placeholder={
+                            !selectedWorkspace
+                              ? "请先登录 Lumi 同步品牌空间"
+                              : activeRunId
+                                ? canSteerActiveRun
+                                  ? "输入新要求，按 Enter 插话"
+                                  : "输入下一条消息，完成后自动发送"
+                                : "输入你的运营需求，支持 @ 引用素材或 / 调用技能…"
                           }
-                          onSelectEffort={(effort) =>
-                            void handleUpdateRuntimeOption(activeEngine, { effort })
-                          }
-                          onRefresh={() => void refreshBootstrap()}
-                          fetchModelsForEngine={async (eng) => {
-                            if (!selectedSessionId) return null;
-                            return daemonApi
-                              .getSessionRuntimeState(selectedSessionId, eng)
-                              .catch(() => null);
-                          }}
+                          disabled={!selectedWorkspace}
+                          className="w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 outline-none disabled:opacity-50"
                         />
 
-                        {runtimeState &&
-                          (runtimeState.contextWindowTokens > 0 ||
-                            runtimeState.models.length > 0) && (
-                            <ContextRing
-                              percent={runtimeState.contextPercent}
-                              usedTokens={runtimeState.contextUsedTokens}
-                              windowTokens={runtimeState.contextWindowTokens}
-                            />
-                          )}
-
-                        {activeRunId && !inputText.trim() ? (
-                          <button
-                            type="button"
-                            onClick={() => void daemonApi.cancelRun(activeRunId)}
-                            title="停止"
-                            className="flex size-8 cursor-pointer items-center justify-center rounded-full bg-foreground text-background transition hover:opacity-85"
-                          >
-                            <Square className="size-3 fill-current" />
-                          </button>
-                        ) : activeRunId && inputText.trim() ? (
-                          <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-1 pb-2.5">
+                          <div className="flex items-center gap-1 text-xs text-muted-foreground">
                             <button
                               type="button"
-                              onClick={() => void daemonApi.cancelRun(activeRunId)}
-                              title="停止"
-                              className="flex size-7 cursor-pointer items-center justify-center rounded-full border border-border text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                              onClick={() => {
+                                setShowSkillPalette(false);
+                                setMentionMatch(null);
+                                setMentionActiveIdx(0);
+                                setMentionOpen((v) => !v);
+                                composerRef.current?.focus();
+                              }}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-muted hover:text-foreground"
                             >
-                              <Square className="size-2.5 fill-current" />
+                              <AtSign className="size-3.5" />
+                              <span>引用</span>
                             </button>
                             <button
                               type="button"
-                              onClick={() => void handleSendOrSteer()}
-                              className={`flex h-7 cursor-pointer items-center justify-center gap-1 rounded-full px-3 text-xs font-medium transition ${
-                                canSteerActiveRun
-                                  ? "bg-tide text-white hover:opacity-90"
-                                  : "bg-primary text-primary-foreground hover:opacity-90"
-                              }`}
+                              onClick={() => setShowSkillPalette((v) => !v)}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-muted hover:text-foreground"
                             >
-                              <ArrowUp className="size-3.5" />
-                              <span>{canSteerActiveRun ? "插话" : "排队"}</span>
+                              <Slash className="size-3.5" />
+                              <span>技能</span>
                             </button>
+                            {selectedWorkspace && (
+                              <button
+                                type="button"
+                                onClick={() => void handleChangeLocalDir()}
+                                title={`更换本地素材文件夹（当前：${selectedWorkspace.rootDir}）`}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-muted hover:text-foreground"
+                              >
+                                <Plus className="size-3.5" />
+                                <FolderOpen className="size-3.5" />
+                              </button>
+                            )}
                           </div>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={
-                              !selectedWorkspace ||
-                              (!inputText.trim() && attachedMentions.length === 0)
-                            }
-                            onClick={() => void handleSendOrSteer()}
-                            title="发送"
-                            className="flex size-8 cursor-pointer items-center justify-center rounded-full bg-foreground text-background transition hover:opacity-85 disabled:bg-muted disabled:text-muted-foreground"
-                          >
-                            <ArrowUp className="size-4" />
-                          </button>
-                        )}
+
+                          <div className="flex items-center gap-1.5">
+                            <RuntimeModelPopover
+                              activeEngine={activeEngine}
+                              activePiModelId={activeModelId}
+                              health={health}
+                              runtimeState={runtimeState}
+                              loadingRuntimeState={loadingRuntimeState}
+                              onSelectEngine={(eng) => setActiveEngine(eng)}
+                              onSelectModel={(eng, model) =>
+                                void handleUpdateRuntimeOption(eng, { model })
+                              }
+                              onSelectEffort={(effort) =>
+                                void handleUpdateRuntimeOption(activeEngine, { effort })
+                              }
+                              onRefresh={() => void refreshBootstrap()}
+                              fetchModelsForEngine={async (eng) => {
+                                if (!selectedSessionId) return null;
+                                return daemonApi
+                                  .getSessionRuntimeState(selectedSessionId, eng)
+                                  .catch(() => null);
+                              }}
+                            />
+
+                            {runtimeState &&
+                              (runtimeState.contextWindowTokens > 0 ||
+                                runtimeState.models.length > 0) && (
+                                <ContextRing
+                                  percent={runtimeState.contextPercent}
+                                  usedTokens={runtimeState.contextUsedTokens}
+                                  windowTokens={runtimeState.contextWindowTokens}
+                                />
+                              )}
+
+                            {activeRunId && !inputText.trim() ? (
+                              <button
+                                type="button"
+                                onClick={() => void daemonApi.cancelRun(activeRunId)}
+                                title="停止"
+                                className="flex size-8 cursor-pointer items-center justify-center rounded-full bg-foreground text-background transition hover:opacity-85"
+                              >
+                                <Square className="size-3 fill-current" />
+                              </button>
+                            ) : activeRunId && inputText.trim() ? (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void daemonApi.cancelRun(activeRunId)}
+                                  title="停止"
+                                  className="flex size-7 cursor-pointer items-center justify-center rounded-full border border-border text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                                >
+                                  <Square className="size-2.5 fill-current" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSendOrSteer()}
+                                  className={`flex h-7 cursor-pointer items-center justify-center gap-1 rounded-full px-3 text-xs font-medium transition ${
+                                    canSteerActiveRun
+                                      ? "bg-tide text-white hover:opacity-90"
+                                      : "bg-primary text-primary-foreground hover:opacity-90"
+                                  }`}
+                                >
+                                  <ArrowUp className="size-3.5" />
+                                  <span>{canSteerActiveRun ? "插话" : "排队"}</span>
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={
+                                  !selectedWorkspace ||
+                                  (!inputText.trim() && attachedMentions.length === 0)
+                                }
+                                onClick={() => void handleSendOrSteer()}
+                                title="发送"
+                                className="flex size-8 cursor-pointer items-center justify-center rounded-full bg-foreground text-background transition hover:opacity-85 disabled:bg-muted disabled:text-muted-foreground"
+                              >
+                                <ArrowUp className="size-4" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                </div>
+                  }
+                />
               </main>
             )}
 
