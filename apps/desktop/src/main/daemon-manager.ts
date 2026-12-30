@@ -1,5 +1,6 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -71,21 +72,41 @@ async function resolveWindowsProxyUrl(): Promise<string | undefined> {
 async function probeDaemonHealth(
   url: string,
   expectedHostKind?: HostTarget,
-): Promise<{ ok: boolean; hostKind?: string }> {
+): Promise<{ ok: boolean; hostKind?: string; buildId?: string | null; activeRuns?: number }> {
   try {
     let res = await fetch(`${url}/ping`, { signal: AbortSignal.timeout(1500) });
     if (res.status === 404) {
       res = await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(1500) });
     }
     if (!res.ok) return { ok: false };
-    const json = (await res.json()) as { ok?: boolean; hostKind?: string };
+    const json = (await res.json()) as {
+      ok?: boolean;
+      hostKind?: string;
+      buildId?: string | null;
+      activeRuns?: number;
+    };
     if (!json.ok) return { ok: false };
     if (expectedHostKind && json.hostKind && json.hostKind !== expectedHostKind) {
       return { ok: false, hostKind: json.hostKind };
     }
-    return { ok: true, hostKind: json.hostKind };
+    return {
+      ok: true,
+      hostKind: json.hostKind,
+      buildId: json.buildId ?? null,
+      activeRuns: typeof json.activeRuns === "number" ? json.activeRuns : 0,
+    };
   } catch {
     return { ok: false };
+  }
+}
+
+export function computeBundleBuildId(bundlePath: string): string | null {
+  try {
+    if (!existsSync(bundlePath)) return null;
+    const hash = createHash("sha256").update(readFileSync(bundlePath)).digest("hex").slice(0, 16);
+    return `${app.getVersion()}-${hash}`;
+  } catch {
+    return null;
   }
 }
 
@@ -95,6 +116,7 @@ export interface WslDaemonScriptOptions {
   skillsDirWsl?: string | null;
   fallbackRepoWsl: string;
   hostProxy?: string | null;
+  buildId?: string | null;
 }
 
 /**
@@ -132,6 +154,7 @@ export function buildWslDaemonScript(opts: WslDaemonScriptOptions): string {
     'export PATH="$(dirname "$NODE_BIN"):$PATH"',
     `export LUMI_DAEMON_PORT="${opts.wslPort}"`,
     'export LUMI_DAEMON_HOST="127.0.0.1"',
+    ...(opts.buildId ? [`export LUMI_DAEMON_BUILD_ID="${opts.buildId}"`] : []),
   ];
 
   // 必须在任何 exec 之前注入代理（优先宿主机代理；未设时自动从 WSL 用户登录 Shell 如 ~/.zshrc / ~/.bashrc 继承代理）
@@ -434,15 +457,63 @@ export class DaemonHostManager {
     return "node";
   }
 
-  /** 确保本机 Daemon 已在线，若尚未运行则由 Electron 自动拉起并注入密钥。 */
+  /** 尝试停止端口上过期的旧版常驻 Daemon（升级安装包后避免继续复用旧版 daemon.mjs）。 */
+  private async stopStaleDaemon(url: string, wslDistro?: string): Promise<void> {
+    try {
+      await fetch(`${url}/api/shutdown`, {
+        method: "POST",
+        signal: AbortSignal.timeout(1500),
+      });
+    } catch {
+      // 旧版（如 v0.2.0 / v0.2.1）尚无 /api/shutdown，下面走 WSL 精准停端口兜底
+    }
+
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise((r) => setTimeout(r, 250));
+      if (!(await probeDaemonHealth(url)).ok) return;
+    }
+
+    if (wslDistro && process.platform === "win32") {
+      try {
+        await execFileAsync(
+          wslExeBinary(),
+          [
+            "-d",
+            wslDistro,
+            "--",
+            "bash",
+            "-lc",
+            `PID=$(ss -tlnp 2>/dev/null | awk '/:${WSL_DAEMON_PORT} /{if (match($0,/pid=([0-9]+)/,m)) print m[1]}' | head -n1); [ -n "$PID" ] && kill "$PID" 2>/dev/null || true`,
+          ],
+          { timeout: 4000, windowsHide: true },
+        );
+        for (let i = 0; i < 8; i += 1) {
+          await new Promise((r) => setTimeout(r, 250));
+          if (!(await probeDaemonHealth(url)).ok) return;
+        }
+      } catch {
+        // 忽略清理异常，回退复用或等待后续重试
+      }
+    }
+  }
+
+  /** 确保本机 Daemon 已在线，若尚未运行或版本过期则由 Electron 自动拉起并注入密钥。 */
   async ensureLocalDaemon(): Promise<boolean> {
-    if ((await probeDaemonHealth(this.localDaemonUrl)).ok) {
-      await this.onDaemonReady(this.localDaemonUrl);
-      return true;
+    const packaged = this.resolvePackagedDaemonBundle();
+    const expectedBuildId = packaged ? computeBundleBuildId(packaged.bundlePath) : null;
+    const existing = await probeDaemonHealth(this.localDaemonUrl);
+    if (existing.ok) {
+      const stale = Boolean(
+        expectedBuildId && existing.buildId !== expectedBuildId && (existing.activeRuns ?? 0) === 0,
+      );
+      if (!stale) {
+        await this.onDaemonReady(this.localDaemonUrl);
+        return true;
+      }
+      await this.stopStaleDaemon(this.localDaemonUrl);
     }
 
     const proxy = await resolveWindowsProxyUrl();
-    const packaged = this.resolvePackagedDaemonBundle();
     const tsxCli = !app.isPackaged ? this.resolveLocalTsxCli() : null;
     const daemonEntry = join(this.repoRootDir, "apps", "daemon", "src", "main.ts");
 
@@ -457,6 +528,7 @@ export class DaemonHostManager {
       args = [packaged.bundlePath];
       cwd = dirname(packaged.bundlePath);
       extraEnv.ELECTRON_RUN_AS_NODE = "1";
+      if (expectedBuildId) extraEnv.LUMI_DAEMON_BUILD_ID = expectedBuildId;
       if (packaged.skillsDir) extraEnv.LUMI_SKILLS_DIR = packaged.skillsDir;
       if (packaged.binDir) extraEnv.LUMI_BIN_DIR = packaged.binDir;
     } else if (tsxCli && existsSync(daemonEntry)) {
@@ -526,6 +598,7 @@ export class DaemonHostManager {
 
     const startTask = (async () => {
       const packaged = this.resolvePackagedDaemonBundle();
+      const expectedBuildId = packaged ? computeBundleBuildId(packaged.bundlePath) : null;
       const hostProxy = await resolveWindowsProxyUrl();
       if (this.shuttingDown) return;
 
@@ -535,6 +608,7 @@ export class DaemonHostManager {
         skillsDirWsl: packaged?.skillsDir ? windowsPathToWsl(packaged.skillsDir) : null,
         fallbackRepoWsl: windowsPathToWsl(this.repoRootDir),
         hostProxy: hostProxy ?? null,
+        buildId: expectedBuildId,
       });
 
       const child = spawn(wslExeBinary(), ["-d", distro, "--", "bash", "-s"], {
@@ -570,13 +644,41 @@ export class DaemonHostManager {
 
     const task = (async () => {
       const directUrl = `http://127.0.0.1:${WSL_DAEMON_PORT}`;
+      const packaged = this.resolvePackagedDaemonBundle();
+      const expectedBuildId = packaged ? computeBundleBuildId(packaged.bundlePath) : null;
       let readyUrl: string | null = null;
 
-      if ((await probeDaemonHealth(directUrl, "wsl")).ok) {
-        readyUrl = directUrl;
-      } else if (this.wslDaemonUrl && (await probeDaemonHealth(this.wslDaemonUrl, "wsl")).ok) {
-        readyUrl = this.wslDaemonUrl;
-      } else {
+      const directProbe = await probeDaemonHealth(directUrl, "wsl");
+      if (directProbe.ok) {
+        const stale = Boolean(
+          expectedBuildId &&
+            directProbe.buildId !== expectedBuildId &&
+            (directProbe.activeRuns ?? 0) === 0,
+        );
+        if (stale) {
+          await this.stopStaleDaemon(directUrl, distro);
+        } else {
+          readyUrl = directUrl;
+        }
+      }
+
+      if (!readyUrl && this.wslDaemonUrl) {
+        const existingBridge = await probeDaemonHealth(this.wslDaemonUrl, "wsl");
+        if (existingBridge.ok) {
+          const stale = Boolean(
+            expectedBuildId &&
+              existingBridge.buildId !== expectedBuildId &&
+              (existingBridge.activeRuns ?? 0) === 0,
+          );
+          if (stale) {
+            await this.stopStaleDaemon(this.wslDaemonUrl, distro);
+          } else {
+            readyUrl = this.wslDaemonUrl;
+          }
+        }
+      }
+
+      if (!readyUrl) {
         await this.startWslNativeDaemon(distro);
         // WSL 冷启动可能需要 10~20 秒，留足等待窗口避免误判超时回退到 Windows
         for (let i = 0; i < 50; i += 1) {

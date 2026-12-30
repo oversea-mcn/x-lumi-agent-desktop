@@ -466,14 +466,23 @@ export function createDaemonApp(options: DaemonAppOptions) {
   }> | null = null;
   const HEALTH_CAPS_TTL_MS = 60_000;
 
-  // 极速探活端点（零子进程派生，<1ms，供 Electron 看门狗与连接校验使用）
+  // 极速探活端点（零子进程派生，<1ms，供 Electron 看门狗与升级版本校验使用）
   app.get("/ping", (c) =>
     c.json({
       ok: true,
       hostKind: isWslGuest ? "wsl" : "local",
+      buildId: process.env.LUMI_DAEMON_BUILD_ID ?? null,
       activeRuns: runManager.listActiveRunIds().length,
     }),
   );
+
+  // 供新版 Electron 在检测到旧版常驻 Daemon 时优雅接管退出（仅允许本机 Loopback，无运行中任务时立刻退出）
+  app.post("/api/shutdown", (c) => {
+    setTimeout(() => {
+      process.exit(0);
+    }, 30);
+    return c.json({ ok: true });
+  });
 
   app.get("/healthz", async (c) => {
     const forceRefresh = c.req.query("refresh") === "1";
@@ -533,7 +542,7 @@ export function createDaemonApp(options: DaemonAppOptions) {
     const items = BYOK_PROVIDERS.map((id) => {
       const preset = PROVIDER_PRESETS[id];
       const saved = stored.get(id);
-      const hasLocalKey = secrets.hasProviderApiKey(id) || Boolean(saved?.hasApiKey);
+      const hasLocalKey = secrets.hasProviderApiKey(id);
       const cloudManaged =
         id === "openrouter" &&
         !hasLocalKey &&

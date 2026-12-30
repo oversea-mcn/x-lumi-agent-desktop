@@ -18,6 +18,7 @@ describe("WSL daemon launcher script", () => {
       skillsDirWsl: "/mnt/c/Users/test/AppData/Local/Programs/lumi-desktop/resources/skills",
       fallbackRepoWsl: "/mnt/c/Users/test/x-lumi-agent-desktop",
       hostProxy: "http://127.0.0.1:7890",
+      buildId: "0.2.2-abc123",
     });
 
     const proxyExportIdx = script.indexOf('export HTTP_PROXY="$HOST_PROXY"');
@@ -27,6 +28,7 @@ describe("WSL daemon launcher script", () => {
     expect(logRedirectIdx).toBeGreaterThan(-1);
     expect(proxyExportIdx).toBeGreaterThan(logRedirectIdx);
     expect(stagedExecIdx).toBeGreaterThan(proxyExportIdx);
+    expect(script).toContain('export LUMI_DAEMON_BUILD_ID="0.2.2-abc123"');
 
     // 必须复制到 WSL 原生 ext4 目录再启动，不直接从 /mnt/c 执行
     expect(script).toContain('RUNTIME_DIR="$DATA_DIR/runtime"');
