@@ -19,14 +19,13 @@ on:
         type: boolean
         default: true
       target_platform:
-        description: "Build all platforms or backfill a single platform"
+        description: "Build Windows (default) or macOS on GitHub runner"
         type: choice
-        default: all
+        default: windows
         options:
-          - all
-          - macos
           - windows
-          - linux
+          - macos
+          - all
 
 permissions:
   contents: write
@@ -101,48 +100,59 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - key: macos
-            label: macOS (arm64 + x64)
-            os: macos-15
-            platform_flag: --mac
-            artifact_name: lumi-desktop-macos
           - key: windows
             label: Windows (x64)
             os: windows-latest
             platform_flag: --win
             artifact_name: lumi-desktop-windows
-          - key: linux
-            label: Linux (x64)
-            os: ubuntu-latest
-            platform_flag: --linux
-            artifact_name: lumi-desktop-linux
+          - key: macos
+            label: macOS (arm64 + x64)
+            os: macos-15
+            platform_flag: --mac
+            artifact_name: lumi-desktop-macos
 
     steps:
-      - name: Skip unselected platform
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.target_platform != 'all' && github.event.inputs.target_platform != matrix.key
-        run: echo "Skipping ${{ matrix.key }} (selected ${{ github.event.inputs.target_platform }})"
+      - name: Resolve whether to run this platform
+        id: guard
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TARGET="${{ github.event.inputs.target_platform }}"
+            if [[ "$TARGET" == "all" || "$TARGET" == "${{ matrix.key }}" ]]; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            # push tag 默认只跑 Windows 并立刻发布 Release；macOS 由 WarpBuild 云端沙箱 2 分钟直传（避免 GitHub macos-15 长时间排队卡死整条发版链）
+            if [[ "${{ matrix.key }}" == "windows" ]]; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       - name: Checkout
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
+        if: steps.guard.outputs.run == 'true'
         uses: actions/checkout@v4
 
       - name: Setup pnpm
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
+        if: steps.guard.outputs.run == 'true'
         uses: pnpm/action-setup@v4
 
       - name: Setup Node.js 22
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
+        if: steps.guard.outputs.run == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
 
       - name: Install dependencies
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
+        if: steps.guard.outputs.run == 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Sync version to ${{ needs.verify.outputs.version }}
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
+        if: steps.guard.outputs.run == 'true'
         shell: bash
         run: |
           node -e '
@@ -156,11 +166,11 @@ jobs:
           ' "${{ needs.verify.outputs.version }}"
 
       - name: Build Daemon bundle & Electron app
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
+        if: steps.guard.outputs.run == 'true'
         run: pnpm build
 
       - name: Package installer (${{ matrix.label }})
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
+        if: steps.guard.outputs.run == 'true'
         shell: bash
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -181,18 +191,18 @@ jobs:
             --publish never
 
       - name: Collect distributable artifacts
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
+        if: steps.guard.outputs.run == 'true'
         shell: bash
         run: |
           mkdir -p dist-upload
           shopt -s nullglob
-          for f in release/*.dmg release/*.zip release/*.exe release/*.AppImage release/*.blockmap release/latest*.yml; do
+          for f in release/*.dmg release/*.zip release/*.exe release/*.blockmap release/latest*.yml; do
             cp "$f" dist-upload/
           done
           ls -lh dist-upload/
 
       - name: Upload build artifacts
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_platform == 'all' || github.event.inputs.target_platform == matrix.key
+        if: steps.guard.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
@@ -222,7 +232,7 @@ jobs:
           mkdir -p release-assets
           cd release-assets
           shopt -s nullglob
-          files=( *.dmg *.zip *.exe *.AppImage )
+          files=( *.dmg *.zip *.exe )
           if [ ${#files[@]} -eq 0 ]; then
             echo "No platform installers were built" >&2
             exit 1
@@ -250,7 +260,6 @@ jobs:
             release-assets/*.dmg
             release-assets/*.zip
             release-assets/*.exe
-            release-assets/*.AppImage
             release-assets/*.blockmap
             release-assets/latest*.yml
             release-assets/SHA256SUMS.txt
