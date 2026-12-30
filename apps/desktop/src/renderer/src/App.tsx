@@ -47,6 +47,13 @@ import { OpsView as WebOpsView } from "@/views/ops-view";
 import { type SettingsTab, SettingsView as WebSettingsView } from "@/views/settings-view";
 import { TasksView as WebTasksView } from "@/views/tasks-view";
 import type { UpdateStatus } from "../../preload/index.ts";
+import {
+  type AtMentionMatch,
+  AtMentionPopover,
+  detectAtMention,
+  type MentionOption,
+  replaceAtMentionToken,
+} from "./components/AtMentionPopover.tsx";
 import { InspectorPane } from "./components/InspectorPane.tsx";
 import { LumiLogo } from "./components/LumiLogo.tsx";
 import { SettingsModal } from "./components/Modals.tsx";
@@ -205,6 +212,11 @@ export function App() {
 
   const [inputText, setInputText] = useState("");
   const [showSkillPalette, setShowSkillPalette] = useState(false);
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [mentionMatch, setMentionMatch] = useState<AtMentionMatch | null>(null);
+  const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
+  const mentionItemsRef = useRef<MentionOption[]>([]);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeRunSessionId, setActiveRunSessionId] = useState<string | null>(null);
   const [activeRunEngine, setActiveRunEngine] = useState<EngineKind | null>(null);
@@ -1555,7 +1567,38 @@ export function App() {
 
                 {/* 底部输入框（1:1 还原截图纯白圆角卡片 + 左下 @引用 /技能 + 右下运行时与发送） */}
                 <div className="relative shrink-0 bg-card px-6 pt-2 pb-5">
-                  {skillPopupOpen && (
+                  <AtMentionPopover
+                    open={mentionOpen}
+                    query={mentionMatch?.query ?? ""}
+                    cloudWorkspaceId={selectedCloudWsId}
+                    mediaItems={mediaItems}
+                    activeIndex={mentionActiveIdx}
+                    onActiveIndexChange={setMentionActiveIdx}
+                    onItemsChange={(next) => {
+                      mentionItemsRef.current = next;
+                      setMentionActiveIdx((idx) => (idx >= next.length ? 0 : idx));
+                    }}
+                    onSelect={(item) => {
+                      setInputText((prev) =>
+                        replaceAtMentionToken(prev, mentionMatch, item.insertion),
+                      );
+                      setMentionOpen(false);
+                      setMentionMatch(null);
+                      setMentionActiveIdx(0);
+                      composerRef.current?.focus();
+                    }}
+                    onChooseLocalDir={() => {
+                      setMentionOpen(false);
+                      setMentionMatch(null);
+                      void handleChangeLocalDir();
+                    }}
+                    onClose={() => {
+                      setMentionOpen(false);
+                      setMentionMatch(null);
+                    }}
+                  />
+
+                  {skillPopupOpen && !mentionOpen && (
                     <div className="mx-auto mb-2 max-w-[820px] overflow-hidden rounded-xl border border-border bg-popover shadow-lg">
                       <div className="flex items-center justify-between border-b border-border px-3.5 py-2 text-[11px] text-muted-foreground">
                         <span>运营技能</span>
@@ -1623,14 +1666,69 @@ export function App() {
 
                   <div className="mx-auto max-w-[820px] rounded-2xl border border-border bg-card shadow-xs transition-colors focus-within:border-foreground/30">
                     <textarea
+                      ref={composerRef}
                       rows={2}
                       value={inputText}
-                      onChange={(e) => setInputText(e.target.value)}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        setInputText(nextVal);
+                        const matched = detectAtMention(
+                          nextVal,
+                          e.target.selectionStart ?? nextVal.length,
+                        );
+                        if (matched) {
+                          setMentionMatch(matched);
+                          setMentionOpen(true);
+                          setMentionActiveIdx(0);
+                          setShowSkillPalette(false);
+                        } else if (mentionMatch) {
+                          setMentionMatch(null);
+                          setMentionOpen(false);
+                        }
+                      }}
                       onKeyDown={(e) => {
+                        if (mentionOpen) {
+                          const list = mentionItemsRef.current;
+                          if (e.key === "ArrowDown") {
+                            e.preventDefault();
+                            if (list.length > 0) {
+                              setMentionActiveIdx((i) => (i + 1) % list.length);
+                            }
+                            return;
+                          }
+                          if (e.key === "ArrowUp") {
+                            e.preventDefault();
+                            if (list.length > 0) {
+                              setMentionActiveIdx((i) => (i - 1 + list.length) % list.length);
+                            }
+                            return;
+                          }
+                          if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+                            const picked = list[mentionActiveIdx];
+                            if (picked) {
+                              e.preventDefault();
+                              setInputText((prev) =>
+                                replaceAtMentionToken(prev, mentionMatch, picked.insertion),
+                              );
+                              setMentionOpen(false);
+                              setMentionMatch(null);
+                              setMentionActiveIdx(0);
+                              return;
+                            }
+                          }
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            setMentionOpen(false);
+                            setMentionMatch(null);
+                            return;
+                          }
+                        }
                         if (e.key === "Escape") {
                           setShowSkillPalette(false);
                         } else if (e.key === "Enter" && !e.shiftKey) {
                           e.preventDefault();
+                          setMentionOpen(false);
+                          setMentionMatch(null);
                           void handleSendOrSteer();
                         }
                       }}
@@ -1651,7 +1749,13 @@ export function App() {
                       <div className="flex items-center gap-1 text-xs text-muted-foreground">
                         <button
                           type="button"
-                          onClick={() => setRightOpen(true)}
+                          onClick={() => {
+                            setShowSkillPalette(false);
+                            setMentionMatch(null);
+                            setMentionActiveIdx(0);
+                            setMentionOpen((v) => !v);
+                            composerRef.current?.focus();
+                          }}
                           className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-muted hover:text-foreground"
                         >
                           <AtSign className="size-3.5" />
