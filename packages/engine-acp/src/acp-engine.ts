@@ -10,21 +10,8 @@ import type {
 } from "@lumi-desktop/engine-core";
 import type { EngineKind, RuntimeOptionChoice, SessionRuntimeState } from "@lumi-desktop/shared";
 import { AcpJsonRpcPeer } from "./acp-peer.ts";
-import { buildEnrichedCliPath, detectInstalledCliEngines } from "./detect.ts";
-
-/** 清理不该透传给外部 CLI 子进程的敏感环境变量，并补全 PATH 避免 macOS GUI 启动找不到 node。 */
-function buildCleanCliEnv(binaryPath?: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (/^(LUMI_.*(KEY|TOKEN|SECRET|COOKIE)|OPENROUTER_API_KEY|LUMIPATH_API_TOKEN)$/i.test(key)) {
-      delete env[key];
-    }
-  }
-  env.PATH = buildEnrichedCliPath(env.PATH, binaryPath);
-  // 参考 Orca `antigravity-acp-launch-spec.ts`：禁止 agy 后台自动更新抢焦点/中途替换二进制
-  env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-  return env;
-}
+import { detectInstalledCliEngines } from "./detect.ts";
+import { buildCleanCliEnv, ensureSafeWorkspaceDir, normalizeMcpServerKey } from "./env-utils.ts";
 
 const CLAUDE_NATIVE_MODELS: RuntimeOptionChoice[] = [
   { value: "default", name: "Claude Code（默认）" },
@@ -470,14 +457,26 @@ export function parseAcpSessionUpdate(params: unknown): {
 
   if (kind === "tool_call") {
     const toolCallId = typeof u.toolCallId === "string" ? u.toolCallId : undefined;
-    const toolName =
-      typeof u.title === "string"
+    const rawInput =
+      typeof u.rawInput === "object" && u.rawInput !== null
+        ? (u.rawInput as Record<string, unknown>)
+        : undefined;
+    // 参考 Orca `antigravity-dialect.ts`：规范化 Antigravity 工具字段（CommandLine / command_line / Path）
+    const cmdLine =
+      (typeof rawInput?.CommandLine === "string" && rawInput.CommandLine) ||
+      (typeof rawInput?.command_line === "string" && rawInput.command_line) ||
+      (typeof rawInput?.commandLine === "string" && rawInput.commandLine) ||
+      (typeof rawInput?.command === "string" && rawInput.command) ||
+      undefined;
+    const baseTitle =
+      typeof u.title === "string" && u.title
         ? u.title
-        : typeof u.name === "string"
+        : typeof u.name === "string" && u.name
           ? u.name
-          : typeof u.kind === "string"
+          : typeof u.kind === "string" && u.kind
             ? u.kind
             : "tool";
+    const toolName = cmdLine ? `${baseTitle}: ${cmdLine.slice(0, 72)}` : baseTitle;
     return { toolCallId, toolName, toolStatus: "start" };
   }
 
@@ -485,13 +484,28 @@ export function parseAcpSessionUpdate(params: unknown): {
     const status = typeof u.status === "string" ? u.status : "";
     if (status === "completed" || status === "failed" || status === "cancelled") {
       const toolCallId = typeof u.toolCallId === "string" ? u.toolCallId : undefined;
-      const toolName = typeof u.title === "string" ? u.title : "tool";
+      const toolName = typeof u.title === "string" && u.title ? u.title : "tool";
+      const rawOutput =
+        typeof u.rawOutput === "object" && u.rawOutput !== null
+          ? (u.rawOutput as Record<string, unknown>)
+          : undefined;
+      const exitCode =
+        typeof rawOutput?.exitCode === "number"
+          ? rawOutput.exitCode
+          : typeof rawOutput?.exit_code === "number"
+            ? rawOutput.exit_code
+            : undefined;
+      const isErr = status !== "completed" || (exitCode !== undefined && exitCode !== 0);
       return {
         toolCallId,
         toolName,
         toolStatus: "end",
-        toolError: status !== "completed",
-        toolSummary: status === "completed" ? "已完成" : `状态：${status}`,
+        toolError: isErr,
+        toolSummary: isErr
+          ? exitCode !== undefined
+            ? `失败（退出码 ${exitCode}）`
+            : `状态：${status}`
+          : "已完成",
       };
     }
     return null;
@@ -604,10 +618,14 @@ export class AcpCliEngine implements LumiAgentEngine {
 
   private async getOrCreateAcpSession(
     sessionId: string,
+    workspaceId: string,
     workspaceDir: string,
     spec: { command: string; args: string[] },
     mcpServersList?: McpHttpServerConfig[],
+    externalSessionId?: string | null,
+    onExternalSessionId?: (id: string) => void,
   ): Promise<LiveAcpSession> {
+    const safeCwd = ensureSafeWorkspaceDir(workspaceDir, workspaceId);
     const existing = this.liveSessions.get(sessionId);
     const desiredFingerprint =
       mcpServersList && mcpServersList.length > 0
@@ -616,20 +634,21 @@ export class AcpCliEngine implements LumiAgentEngine {
     if (
       existing &&
       !existing.peer.closed &&
-      existing.cwd === workspaceDir &&
+      existing.cwd === safeCwd &&
       (!desiredFingerprint || existing.mcpUrl === desiredFingerprint)
     ) {
       return existing;
     }
     const prevModel = existing?.currentModel ?? null;
     const prevEffort = existing?.currentEffort ?? null;
+    const savedSessionId = existing?.acpSessionId ?? externalSessionId ?? null;
     if (existing) {
       this.disposeSession(sessionId);
     }
 
     const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(spec.command);
     const proc = spawn(spec.command, spec.args, {
-      cwd: workspaceDir,
+      cwd: safeCwd,
       stdio: ["pipe", "pipe", "pipe"],
       shell: isWinCmd,
       windowsHide: true,
@@ -688,43 +707,69 @@ export class AcpCliEngine implements LumiAgentEngine {
           clientInfo: { name: "lumi-desktop", version: "0.1.0" },
           clientCapabilities: {},
         },
-        30_000,
+        60_000,
       );
 
       const mcpServers = (mcpServersList ?? []).map((srv) => ({
         type: "http",
-        name: srv.name,
+        name: normalizeMcpServerKey(srv.name, srv.url),
         url: srv.url,
         headers: [{ name: "x-lumi-mcp-token", value: srv.authToken }],
       }));
 
-      const newRes = await peer.request<{
+      type SessionOpenRes = {
         sessionId?: string;
         configOptions?: AcpConfigOptionRaw[];
         models?: {
           currentModelId?: string;
           availableModels?: Array<{ modelId?: string; name?: string }>;
         };
-      }>(
-        "session/new",
-        {
-          cwd: workspaceDir,
-          mcpServers,
-        },
-        30_000,
-      );
-      if (!newRes?.sessionId) {
+      };
+
+      // 对齐 Orca `acp-structured-handshake.ts`：优先尝试 `session/load` 恢复持久化会话，失败再优雅回退 `session/new`
+      let openRes: SessionOpenRes | null = null;
+      let resumed = false;
+      if (savedSessionId) {
+        openRes = await peer
+          .request<SessionOpenRes>(
+            "session/load",
+            {
+              sessionId: savedSessionId,
+              cwd: safeCwd,
+              mcpServers,
+            },
+            30_000,
+          )
+          .catch(() => null);
+        if (openRes) {
+          resumed = true;
+          if (!openRes.sessionId) openRes.sessionId = savedSessionId;
+        }
+      }
+
+      if (!openRes?.sessionId) {
+        openRes = await peer.request<SessionOpenRes>(
+          "session/new",
+          {
+            cwd: safeCwd,
+            mcpServers,
+          },
+          60_000,
+        );
+      }
+
+      if (!openRes?.sessionId) {
         throw new Error("ACP session/new 未返回 sessionId");
       }
 
-      const cfg = extractAcpConfigState(newRes.configOptions, newRes.models);
+      const cfg = extractAcpConfigState(openRes.configOptions, openRes.models);
       const session: LiveAcpSession = {
         proc,
         peer,
-        acpSessionId: newRes.sessionId,
-        cwd: workspaceDir,
+        acpSessionId: openRes.sessionId,
+        cwd: safeCwd,
         mcpUrl: desiredFingerprint,
-        systemPromptSent: false,
+        systemPromptSent: resumed,
         modelConfigId: cfg.modelConfigId,
         effortConfigId: cfg.effortConfigId,
         currentModel: cfg.currentModel,
@@ -737,6 +782,7 @@ export class AcpCliEngine implements LumiAgentEngine {
       };
       liveRef = session;
       this.liveSessions.set(sessionId, session);
+      onExternalSessionId?.(session.acpSessionId);
 
       // 若之前用户在下拉框切过模型或 Effort，重建挂入 MCP 的会话后自动恢复用户的选择
       if (prevModel && prevModel !== session.currentModel) {
@@ -813,6 +859,7 @@ export class AcpCliEngine implements LumiAgentEngine {
   async getSessionRuntimeState(
     sessionId: string,
     workspaceDir: string,
+    options?: { externalSessionId?: string | null; mcpServers?: McpHttpServerConfig[] },
   ): Promise<SessionRuntimeState> {
     const existing = this.liveSessions.get(sessionId);
     if (existing && !existing.peer.closed) {
@@ -827,7 +874,14 @@ export class AcpCliEngine implements LumiAgentEngine {
     if (!spec) {
       return this.toNativeRuntimeState(sessionId);
     }
-    const live = await this.getOrCreateAcpSession(sessionId, workspaceDir, spec);
+    const live = await this.getOrCreateAcpSession(
+      sessionId,
+      sessionId,
+      workspaceDir,
+      spec,
+      options?.mcpServers,
+      options?.externalSessionId,
+    );
     return this.toRuntimeState(live);
   }
 
@@ -835,6 +889,7 @@ export class AcpCliEngine implements LumiAgentEngine {
     sessionId: string,
     workspaceDir: string,
     patch: { model?: string; effort?: string },
+    options?: { externalSessionId?: string | null; mcpServers?: McpHttpServerConfig[] },
   ): Promise<SessionRuntimeState> {
     const detected = await detectInstalledCliEngines();
     const info = detected.find((d) => d.kind === this.kind);
@@ -848,7 +903,14 @@ export class AcpCliEngine implements LumiAgentEngine {
       if (patch.effort !== undefined) nativeState.currentEffort = patch.effort;
       return this.toNativeRuntimeState(sessionId);
     }
-    const live = await this.getOrCreateAcpSession(sessionId, workspaceDir, spec);
+    const live = await this.getOrCreateAcpSession(
+      sessionId,
+      sessionId,
+      workspaceDir,
+      spec,
+      options?.mcpServers,
+      options?.externalSessionId,
+    );
 
     const applyOption = async (configId: string, value: string) => {
       const res = await live.peer.request<{ configOptions?: AcpConfigOptionRaw[] }>(
@@ -916,9 +978,12 @@ export class AcpCliEngine implements LumiAgentEngine {
     try {
       live = await this.getOrCreateAcpSession(
         request.sessionId,
+        request.workspaceId,
         request.workspaceDir,
         spec,
         request.mcpServers,
+        request.externalSessionId,
+        request.onExternalSessionId,
       );
     } catch (err) {
       return {
@@ -1000,13 +1065,14 @@ export class AcpCliEngine implements LumiAgentEngine {
       : `${request.systemPrompt}\n\n---\n用户需求：\n${request.prompt}`;
 
     try {
+      // 传 0 禁用固定总时长死超时，避免长视频/深度研究任务跑满 5 分钟被强杀（可随时通过 abort/cancel 中断）
       const res = await live.peer.request<{ stopReason?: string }>(
         "session/prompt",
         {
           sessionId: live.acpSessionId,
           prompt: [{ type: "text", text: textToSend }],
         },
-        300_000,
+        0,
       );
       live.systemPromptSent = true;
       if (request.abortSignal.aborted || res?.stopReason === "cancelled") {

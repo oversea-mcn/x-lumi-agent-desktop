@@ -79,12 +79,9 @@ export function collectPosixToolDirs(home = homedir()): string[] {
     join(home, ".fnm", "current", "bin"),
     join(home, ".asdf", "shims"),
     join(home, ".local", "share", "mise", "shims"),
-    "/opt/homebrew/bin",
-    "/opt/homebrew/sbin",
-    "/usr/local/bin",
   ];
 
-  // 扫描 nvm 安装的 Node 版本目录（优先最新版本）
+  // 扫描 nvm 安装的 Node 版本目录（优先最新版本，且排在 /usr/local/bin 之前避免命中古旧系统残留）
   const nvmDir = join(home, ".nvm", "versions", "node");
   if (existsSync(nvmDir)) {
     try {
@@ -98,6 +95,8 @@ export function collectPosixToolDirs(home = homedir()): string[] {
       // 忽略目录读取权限错误
     }
   }
+
+  dirs.push("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin");
 
   return dirs.filter((d) => existsSync(d));
 }
@@ -226,9 +225,24 @@ function getLocalFallbackDirs(candidate: CliCandidate): string[] {
 
 async function resolveLocalBinary(binary: string, extraDirs: string[]): Promise<string | null> {
   const isWin = process.platform === "win32";
-  // 1. 先检查 Orca 风格已知安装目录（无需额外子进程）
+  const sep = isWin ? ";" : delimiter;
   const exts = isWin ? [".exe", ".cmd", ".bat", ""] : [""];
-  for (const dir of extraDirs) {
+
+  // 1. 优先尊重用户当前 PATH 顺序（与终端 `which` / `where` 一致），再查常见工具目录兜底
+  const searchDirs: string[] = [];
+  const seen = new Set<string>();
+  const addDir = (d: string) => {
+    const trimmed = d.trim();
+    if (!trimmed) return;
+    const key = isWin ? trimmed.toLowerCase() : trimmed;
+    if (seen.has(key)) return;
+    seen.add(key);
+    searchDirs.push(trimmed);
+  };
+  for (const dir of (process.env.PATH ?? "").split(sep)) addDir(dir);
+  for (const dir of extraDirs) addDir(dir);
+
+  for (const dir of searchDirs) {
     for (const ext of exts) {
       const candidate = join(dir, `${binary}${ext}`);
       if (existsSync(candidate)) {

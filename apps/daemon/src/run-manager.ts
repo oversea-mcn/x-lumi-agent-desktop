@@ -15,8 +15,10 @@ import {
   listScheduledTasks,
   type StoredRunEvent,
   searchKnowledgeDocs,
+  updateSessionEngineKind,
+  updateSessionExternalId,
 } from "@lumi-desktop/db";
-import type { LumiAgentEngine } from "@lumi-desktop/engine-core";
+import type { LumiAgentEngine, McpHttpServerConfig } from "@lumi-desktop/engine-core";
 import {
   type EngineKind,
   type ExecutionTarget,
@@ -53,6 +55,60 @@ export class RunManager {
     private readonly lumiCloud?: LumiCloudAccountStore,
     private readonly mcpOptions?: { daemonSelfUrl: string; mcpAuthToken: string },
   ) {}
+
+  /**
+   * 统一计算会话应挂载的 MCP 清单（供 runtime-state 预热和实际回合共用，
+   * 确保下拉框探测与首次对话挂载一致，避免 ACP / Claude / Codex 会话被反复强杀重建）。
+   */
+  async resolveSessionMcpServers(
+    workspaceId: string,
+    sessionId: string,
+  ): Promise<McpHttpServerConfig[]> {
+    if (!this.mcpOptions) return [];
+    const base = this.mcpOptions.daemonSelfUrl;
+    const token = this.mcpOptions.mcpAuthToken;
+    const encWs = encodeURIComponent(workspaceId);
+    const encSes = encodeURIComponent(sessionId);
+    const mcpServers: McpHttpServerConfig[] = [
+      {
+        name: "lumi",
+        url: `${base}/mcp/lumi/${encWs}?sessionId=${encSes}`,
+        authToken: token,
+      },
+    ];
+    if (this.lumiCloud?.isSignedIn()) {
+      const cloudMcpCaps = await this.lumiCloud.fetchWorkspaceCloudMcpCapabilities(workspaceId);
+      if (cloudMcpCaps.cloudMcpSupported) {
+        mcpServers.push({
+          name: "lumi-cloud",
+          url: `${base}/mcp/cloud/${encWs}/lumi`,
+          authToken: token,
+        });
+        if (cloudMcpCaps.hasMetaAds) {
+          mcpServers.push({
+            name: "meta-ads",
+            url: `${base}/mcp/cloud/${encWs}/meta-ads`,
+            authToken: token,
+          });
+        }
+        if (cloudMcpCaps.hasTiktokAds) {
+          mcpServers.push({
+            name: "tiktok-ads",
+            url: `${base}/mcp/cloud/${encWs}/tiktok-ads`,
+            authToken: token,
+          });
+        }
+        for (const slug of cloudMcpCaps.customSlugs) {
+          mcpServers.push({
+            name: `custom-${slug}`,
+            url: `${base}/mcp/cloud/${encWs}/custom/${encodeURIComponent(slug)}`,
+            authToken: token,
+          });
+        }
+      }
+    }
+    return mcpServers;
+  }
 
   subscribe(runId: string, listener: RunEventListener): () => void {
     let set = this.listeners.get(runId);
@@ -97,6 +153,14 @@ export class RunManager {
     const engineKind = input.engineOverride ?? session.engineKind ?? workspace.defaultEngine;
     const engine = this.engines.get(engineKind);
     if (!engine) throw new Error(`不支持的引擎类型: ${engineKind}`);
+
+    // 若用户切换了引擎类型，同步记录在会话上并清空旧引擎的外部会话 ID，防止跨引擎误用 resume ID
+    let externalSessionId = session.externalSessionId;
+    if (session.engineKind !== engineKind) {
+      updateSessionEngineKind(this.sqlite, session.id, engineKind);
+      updateSessionExternalId(this.sqlite, session.id, null);
+      externalSessionId = null;
+    }
 
     const runId = makeId("run");
     const history = listMessages(this.sqlite, session.id)
@@ -155,15 +219,19 @@ export class RunManager {
           summary: string;
           content: string;
         }> = [];
-        let cloudMcpCaps = { hasMetaAds: false, hasTiktokAds: false, customSlugs: [] as string[] };
-        if (this.lumiCloud?.isSignedIn()) {
-          const [kbDocs, conns, mcpCaps] = await Promise.all([
-            this.lumiCloud.fetchWorkspaceKnowledge(workspace.id),
-            this.lumiCloud.fetchWorkspaceConnections(workspace.id),
-            this.lumiCloud.fetchWorkspaceCloudMcpCapabilities(workspace.id),
-          ]);
+        const [mcpServers, cloudData] = await Promise.all([
+          this.resolveSessionMcpServers(workspace.id, session.id),
+          this.lumiCloud?.isSignedIn()
+            ? Promise.all([
+                this.lumiCloud.fetchWorkspaceKnowledge(workspace.id),
+                this.lumiCloud.fetchWorkspaceConnections(workspace.id),
+              ])
+            : Promise.resolve(null),
+        ]);
+
+        if (cloudData) {
+          const [kbDocs, conns] = cloudData;
           cloudKnowledgeDocs = kbDocs;
-          cloudMcpCaps = mcpCaps;
           if (kbDocs.length > 0) {
             try {
               const kbDir = join(workspace.rootDir, ".lumi", "knowledge");
@@ -196,48 +264,14 @@ export class RunManager {
           }
         }
 
-        const mcpServers: Array<{ name: string; url: string; authToken: string }> = [];
-        if (this.mcpOptions) {
-          const base = this.mcpOptions.daemonSelfUrl;
-          const token = this.mcpOptions.mcpAuthToken;
-          const encWs = encodeURIComponent(workspace.id);
-          const encSes = encodeURIComponent(session.id);
-          // 1. 本地 Lumi MCP（本地素材/FFmpeg、本地签核、本地定时任务、云端评论/账号/数据/知识库）
-          mcpServers.push({
-            name: "lumi",
-            url: `${base}/mcp/lumi/${encWs}?sessionId=${encSes}`,
-            authToken: token,
-          });
-          // 2. 云端 Lumi / 广告 / 自定义远程 MCP（找对标/抓爆款/生图/Meta&TikTok官方广告MCP）
-          if (this.lumiCloud?.isSignedIn()) {
-            mcpServers.push({
-              name: "lumi-cloud",
-              url: `${base}/mcp/cloud/${encWs}/lumi`,
-              authToken: token,
-            });
-            if (cloudMcpCaps.hasMetaAds) {
-              mcpServers.push({
-                name: "meta-ads",
-                url: `${base}/mcp/cloud/${encWs}/meta-ads`,
-                authToken: token,
-              });
-            }
-            if (cloudMcpCaps.hasTiktokAds) {
-              mcpServers.push({
-                name: "tiktok-ads",
-                url: `${base}/mcp/cloud/${encWs}/tiktok-ads`,
-                authToken: token,
-              });
-            }
-            for (const slug of cloudMcpCaps.customSlugs) {
-              mcpServers.push({
-                name: `custom-${slug}`,
-                url: `${base}/mcp/cloud/${encWs}/custom/${encodeURIComponent(slug)}`,
-                authToken: token,
-              });
-            }
-          }
-        }
+        // 记录结构化思考与工具轨迹，回合结束一并持久化到 SQLite messages.meta_json（切会话/刷新不丢）
+        let thinkingAcc = "";
+        const persistedTools: Array<{
+          id: string;
+          name: string;
+          status: "running" | "ok" | "error";
+          summary?: string;
+        }> = [];
 
         const result = await engine.runTurn({
           runId,
@@ -253,6 +287,13 @@ export class RunManager {
           systemPrompt: `${DEFAULT_SYSTEM_PROMPT}\n\n当前品牌空间：${workspace.name}${workspace.brandTag ? `（${workspace.brandTag}）` : ""}\n本机素材目录：${workspace.rootDir}\n内置运营技能清单：${availableSkillsLine}${cloudContextSection}${skillInjectSection}`,
           secrets: this.secrets,
           mcpServers: mcpServers.length > 0 ? mcpServers : undefined,
+          externalSessionId,
+          onExternalSessionId: (extId) => {
+            if (extId && extId !== externalSessionId) {
+              externalSessionId = extId;
+              updateSessionExternalId(this.sqlite, session.id, extId);
+            }
+          },
           knowledge: {
             search: (query) => {
               const q = query.trim().toLowerCase();
@@ -341,17 +382,48 @@ export class RunManager {
           },
           abortSignal: abort.signal,
           onEvent: (ev) => {
+            if (ev.type === "thinking_delta") {
+              thinkingAcc += ev.delta;
+            } else if (ev.type === "tool_start") {
+              persistedTools.push({ id: ev.toolCallId, name: ev.toolName, status: "running" });
+            } else if (ev.type === "tool_end") {
+              const target = persistedTools.find((t) => t.id === ev.toolCallId);
+              if (target) {
+                target.status = ev.isError ? "error" : "ok";
+                target.summary = ev.summary;
+              } else {
+                persistedTools.push({
+                  id: ev.toolCallId,
+                  name: ev.toolName,
+                  status: ev.isError ? "error" : "ok",
+                  summary: ev.summary,
+                });
+              }
+            }
             this.emit(ev);
           },
         });
 
-        if (result.assistantText.trim()) {
+        if (result.externalSessionId && result.externalSessionId !== externalSessionId) {
+          updateSessionExternalId(this.sqlite, session.id, result.externalSessionId);
+        }
+
+        const hasStructuredTrace = Boolean(thinkingAcc.trim() || persistedTools.length > 0);
+        if (result.assistantText.trim() || hasStructuredTrace) {
           appendMessage(this.sqlite, {
             sessionId: session.id,
             runId,
             role: "assistant",
-            contentText: result.assistantText,
-            meta: { status: result.status },
+            contentText:
+              result.assistantText.trim() ||
+              (result.errorMessage ? `执行未完成：${result.errorMessage}` : "已完成工具调用。"),
+            meta: {
+              status: result.status,
+              engineKind,
+              ...(thinkingAcc.trim() ? { thinking: thinkingAcc.slice(0, 16_000) } : {}),
+              ...(persistedTools.length > 0 ? { toolTraces: persistedTools } : {}),
+              ...(result.errorMessage ? { error: result.errorMessage } : {}),
+            },
           });
         }
 

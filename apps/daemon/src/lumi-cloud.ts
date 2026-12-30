@@ -40,11 +40,17 @@ export class LumiCloudAccountStore {
   private connections: LumiCloudConnection[] = [];
   private syncedAt: number | null = null;
   private syncError: string | null = null;
+  private cloudMcpSupportCache: {
+    siteOrigin: string;
+    supported: boolean;
+    checkedAt: number;
+  } | null = null;
 
   setSession(siteOrigin: string, cookieHeader: string): void {
     this.siteOrigin = siteOrigin.replace(/\/$/, "");
     this.cookieHeader = cookieHeader.trim() || null;
     this.syncError = null;
+    this.cloudMcpSupportCache = null;
   }
 
   clearSession(): void {
@@ -54,6 +60,7 @@ export class LumiCloudAccountStore {
     this.connections = [];
     this.syncedAt = null;
     this.syncError = null;
+    this.cloudMcpSupportCache = null;
   }
 
   isSignedIn(): boolean {
@@ -236,17 +243,60 @@ export class LumiCloudAccountStore {
     }
   }
 
+  /**
+   * 探测当前云端环境是否已部署桌面端云端 MCP 代理（如 staging 已上线，线上主站发版前可能回 404/503）。
+   * 未部署时自动跳过挂载云端 MCP，避免外部 CLI / ACP 初始化因 404 MCP 报错或卡死。
+   */
+  async isCloudMcpSupported(wsId: string): Promise<boolean> {
+    if (!this.cookieHeader || !wsId) return false;
+    const now = Date.now();
+    if (
+      this.cloudMcpSupportCache &&
+      this.cloudMcpSupportCache.siteOrigin === this.siteOrigin &&
+      now - this.cloudMcpSupportCache.checkedAt < 5 * 60_000
+    ) {
+      return this.cloudMcpSupportCache.supported;
+    }
+    try {
+      const res = await fetch(
+        `${this.siteOrigin}/api/workspaces/${encodeURIComponent(wsId)}/mcp/lumi`,
+        {
+          method: "POST",
+          headers: {
+            cookie: this.cookieHeader,
+            origin: this.siteOrigin,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "ping", params: {} }),
+          signal: AbortSignal.timeout(5_000),
+        },
+      );
+      const supported = res.status !== 404 && res.status !== 405 && res.status !== 503;
+      this.cloudMcpSupportCache = { siteOrigin: this.siteOrigin, supported, checkedAt: now };
+      return supported;
+    } catch {
+      this.cloudMcpSupportCache = { siteOrigin: this.siteOrigin, supported: false, checkedAt: now };
+      return false;
+    }
+  }
+
   async fetchWorkspaceCloudMcpCapabilities(wsId: string): Promise<{
+    cloudMcpSupported: boolean;
     hasMetaAds: boolean;
     hasTiktokAds: boolean;
     customSlugs: string[];
   }> {
     if (!this.cookieHeader || !wsId) {
-      return { hasMetaAds: false, hasTiktokAds: false, customSlugs: [] };
+      return { cloudMcpSupported: false, hasMetaAds: false, hasTiktokAds: false, customSlugs: [] };
+    }
+    const cloudMcpSupported = await this.isCloudMcpSupported(wsId);
+    if (!cloudMcpSupported) {
+      return { cloudMcpSupported: false, hasMetaAds: false, hasTiktokAds: false, customSlugs: [] };
     }
     try {
       const [adsRes, mcpRes] = await Promise.all([
-        this.fetchJson(`/api/workspaces/${encodeURIComponent(wsId)}/ad-accounts`).catch(() => ({
+        this.fetchJson(`/api/workspaces/${encodeURIComponent(wsId)}/ads/accounts`).catch(() => ({
           ok: false,
           status: 0,
           data: null,
@@ -261,10 +311,12 @@ export class LumiCloudAccountStore {
       let hasMetaAds = false;
       let hasTiktokAds = false;
       if (adsRes.ok && typeof adsRes.data === "object" && adsRes.data !== null) {
-        const list =
-          (adsRes.data as { adAccounts?: unknown[]; accounts?: unknown[] }).adAccounts ??
-          (adsRes.data as { accounts?: unknown[] }).accounts ??
-          [];
+        const adsObj = adsRes.data as {
+          bound?: unknown[];
+          adAccounts?: unknown[];
+          accounts?: unknown[];
+        };
+        const list = adsObj.bound ?? adsObj.adAccounts ?? adsObj.accounts ?? [];
         if (Array.isArray(list)) {
           for (const item of list) {
             if (!item || typeof item !== "object") continue;
@@ -291,9 +343,9 @@ export class LumiCloudAccountStore {
         }
       }
 
-      return { hasMetaAds, hasTiktokAds, customSlugs };
+      return { cloudMcpSupported: true, hasMetaAds, hasTiktokAds, customSlugs };
     } catch {
-      return { hasMetaAds: false, hasTiktokAds: false, customSlugs: [] };
+      return { cloudMcpSupported: true, hasMetaAds: false, hasTiktokAds: false, customSlugs: [] };
     }
   }
 

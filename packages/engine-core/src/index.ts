@@ -74,6 +74,10 @@ export interface EngineRunRequest {
   tasks?: TaskToolBridge;
   /** 挂载给外部 CLI 运行时的 Streamable HTTP MCP 清单（本地 Lumi + 云端 Lumi / 广告 / 自定义 MCP）。 */
   mcpServers?: McpHttpServerConfig[];
+  /** 已持久化在本地 SQLite 的外部运行时会话 ID（Claude session_id / Codex threadId / ACP sessionId）。 */
+  externalSessionId?: string | null;
+  /** 外部运行时首次分配或更新会话 ID 时回调落库，保证 daemon 重启后仍可续聊。 */
+  onExternalSessionId?: (externalSessionId: string) => void;
   abortSignal: AbortSignal;
   onEvent: (event: LumiRunEvent) => void;
 }
@@ -91,11 +95,16 @@ export interface LumiAgentEngine {
   steer?(runId: string, text: string): Promise<boolean>;
   followUp?(runId: string, text: string): Promise<boolean>;
   cancel(runId: string): Promise<void>;
-  getSessionRuntimeState?(sessionId: string, workspaceDir: string): Promise<SessionRuntimeState>;
+  getSessionRuntimeState?(
+    sessionId: string,
+    workspaceDir: string,
+    options?: { externalSessionId?: string | null; mcpServers?: McpHttpServerConfig[] },
+  ): Promise<SessionRuntimeState>;
   setSessionConfig?(
     sessionId: string,
     workspaceDir: string,
     patch: { model?: string; effort?: string },
+    options?: { externalSessionId?: string | null; mcpServers?: McpHttpServerConfig[] },
   ): Promise<SessionRuntimeState>;
 }
 

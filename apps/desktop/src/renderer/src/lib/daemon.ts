@@ -76,12 +76,26 @@ export interface SkillItem {
   description: string;
 }
 
+export interface PersistedToolTrace {
+  id: string;
+  name: string;
+  status: "running" | "ok" | "error";
+  summary?: string;
+}
+
 export interface MessageItem {
   id: number;
   sessionId: string;
   runId: string | null;
   role: "user" | "assistant" | "system";
   contentText: string;
+  meta?: {
+    status?: string;
+    engineKind?: string;
+    thinking?: string;
+    toolTraces?: PersistedToolTrace[];
+    error?: string;
+  };
   createdAt: number;
 }
 

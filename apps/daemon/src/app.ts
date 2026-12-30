@@ -41,6 +41,8 @@ import {
 } from "@lumi-desktop/db";
 import {
   AcpCliEngine,
+  ClaudeSdkEngine,
+  CodexAppServerEngine,
   detectInstalledCliEngines,
   detectWslEnvironment,
   windowsPathToWsl,
@@ -183,8 +185,8 @@ export function createDaemonApp(options: DaemonAppOptions) {
 
   const engines = new Map<EngineKind, LumiAgentEngine>([
     ["pi", options.piEngine ?? new PiLumiEngine()],
-    ["acp-claude", new AcpCliEngine("acp-claude")],
-    ["acp-codex", new AcpCliEngine("acp-codex")],
+    ["acp-claude", new ClaudeSdkEngine()],
+    ["acp-codex", new CodexAppServerEngine()],
     ["acp-antigravity", new AcpCliEngine("acp-antigravity")],
     ["acp-gemini", new AcpCliEngine("acp-gemini")],
   ]);
@@ -1080,7 +1082,11 @@ export function createDaemonApp(options: DaemonAppOptions) {
     }
 
     try {
-      const state = await engine.getSessionRuntimeState(sessionId, workspace.rootDir);
+      const mcpServers = await runManager.resolveSessionMcpServers(workspace.id, sessionId);
+      const state = await engine.getSessionRuntimeState(sessionId, workspace.rootDir, {
+        externalSessionId: session.engineKind === engineKind ? session.externalSessionId : null,
+        mcpServers,
+      });
       return c.json(state);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
@@ -1109,10 +1115,20 @@ export function createDaemonApp(options: DaemonAppOptions) {
     }
 
     try {
-      const state = await engine.setSessionConfig(sessionId, workspace.rootDir, {
-        model: parsed.data.model,
-        effort: parsed.data.effort,
-      });
+      const mcpServers = await runManager.resolveSessionMcpServers(workspace.id, sessionId);
+      const state = await engine.setSessionConfig(
+        sessionId,
+        workspace.rootDir,
+        {
+          model: parsed.data.model,
+          effort: parsed.data.effort,
+        },
+        {
+          externalSessionId:
+            session.engineKind === parsed.data.engineKind ? session.externalSessionId : null,
+          mcpServers,
+        },
+      );
       return c.json(state);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);

@@ -260,6 +260,26 @@ export function createSession(
   return created;
 }
 
+export function updateSessionExternalId(
+  sqlite: DatabaseSync,
+  sessionId: string,
+  externalSessionId: string | null,
+): void {
+  sqlite
+    .prepare("UPDATE sessions SET external_session_id = ?, updated_at = ? WHERE id = ?")
+    .run(externalSessionId, Date.now(), sessionId);
+}
+
+export function updateSessionEngineKind(
+  sqlite: DatabaseSync,
+  sessionId: string,
+  engineKind: EngineKind,
+): void {
+  sqlite
+    .prepare("UPDATE sessions SET engine_kind = ?, updated_at = ? WHERE id = ?")
+    .run(engineKind, Date.now(), sessionId);
+}
+
 export function listMessages(sqlite: DatabaseSync, sessionId: string): MessageRecord[] {
   const rows = sqlite
     .prepare("SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC")

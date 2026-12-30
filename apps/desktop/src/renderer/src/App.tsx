@@ -737,10 +737,13 @@ export function App() {
     setActiveView("chat");
   };
 
-  const canSteerActiveRun = Boolean(activeRunId && activeRunEngine === "pi");
+  const canSteerActiveRun = Boolean(
+    activeRunId && (activeRunEngine === "pi" || activeRunEngine === "acp-codex"),
+  );
 
   const startTurnImmediately = async (text: string) => {
     if (!selectedSessionId) return;
+    const targetSessionId = selectedSessionId;
     setStreamingText("");
     setStreamingThinking("");
     setToolTraces([]);
@@ -748,7 +751,7 @@ export function App() {
 
     try {
       const turnEngine = activeEngine;
-      const { runId } = await daemonApi.startTurn(selectedSessionId, {
+      const { runId } = await daemonApi.startTurn(targetSessionId, {
         prompt: text,
         engineKind: turnEngine,
         model: { provider: activeProvider, modelId: activeModelId },
@@ -756,13 +759,12 @@ export function App() {
         wslDistro: executionTarget === "wsl" ? (wslDistro ?? undefined) : undefined,
       });
       setActiveRunId(runId);
-      setActiveRunSessionId(selectedSessionId);
+      setActiveRunSessionId(targetSessionId);
       setActiveRunEngine(turnEngine);
 
-      const updatedMsgs = await daemonApi.listMessages(selectedSessionId);
-      setMessages(updatedMsgs.messages);
-
+      // 先建 SSE 订阅再刷新消息列表，消除短回合/秒失败时的事件竞态
       unsubRef.current?.();
+      let settled = false;
       unsubRef.current = await daemonApi.subscribeRunEvents(
         runId,
         (ev: LumiRunEvent) => {
@@ -794,7 +796,7 @@ export function App() {
                   }
                 : {
                     engineKind: turnEngine,
-                    supportsSteer: turnEngine === "pi",
+                    supportsSteer: turnEngine === "pi" || turnEngine === "acp-codex",
                     currentModel: null,
                     models: [],
                     currentEffort: null,
@@ -813,13 +815,15 @@ export function App() {
               body: ev.summary,
             });
           } else if (ev.type === "run_done") {
+            settled = true;
             setActiveRunId(null);
             setActiveRunSessionId(null);
             setActiveRunEngine(null);
             setStreamingText("");
             setStreamingThinking("");
+            setToolTraces([]);
             if (ev.error) setActionNotice(ev.error);
-            void daemonApi.listMessages(selectedSessionId).then((r) => setMessages(r.messages));
+            void daemonApi.listMessages(targetSessionId).then((r) => setMessages(r.messages));
             if (selectedWsId) {
               void refreshWorkspaceContext(selectedWsId);
             }
@@ -837,11 +841,16 @@ export function App() {
           }
         },
         () => {
+          if (settled) return;
           setActiveRunId(null);
           setActiveRunSessionId(null);
           setActiveRunEngine(null);
+          setActionNotice("与本机后台服务的事件连接中断，已重新拉取最新消息");
+          void daemonApi.listMessages(targetSessionId).then((r) => setMessages(r.messages));
         },
       );
+
+      void daemonApi.listMessages(targetSessionId).then((r) => setMessages(r.messages));
     } catch (err) {
       setActiveRunId(null);
       setActiveRunSessionId(null);
@@ -1295,8 +1304,42 @@ export function App() {
                         );
                       }
                       const mentionedMedia = matchMentionedMedia(msg.contentText);
+                      const persistedThinking =
+                        typeof msg.meta?.thinking === "string" && msg.meta.thinking.trim()
+                          ? msg.meta.thinking
+                          : null;
+                      const persistedTools = Array.isArray(msg.meta?.toolTraces)
+                        ? msg.meta.toolTraces
+                        : [];
                       return (
-                        <div key={msg.id} className="space-y-3">
+                        <div key={msg.id} className="space-y-2.5">
+                          {persistedThinking && (
+                            <details className="rounded-lg border border-border/70 bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
+                              <summary className="cursor-pointer select-none font-medium text-foreground/80">
+                                思考过程
+                              </summary>
+                              <p className="mt-1.5 whitespace-pre-wrap leading-relaxed">
+                                {persistedThinking}
+                              </p>
+                            </details>
+                          )}
+                          {persistedTools.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {persistedTools.map((t) => (
+                                <span
+                                  key={t.id}
+                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${
+                                    t.status === "error"
+                                      ? "border-[var(--status-err-fg)]/30 bg-[var(--status-err-bg)] text-[var(--status-err-fg)]"
+                                      : "border-border bg-muted/40 text-muted-foreground"
+                                  }`}
+                                >
+                                  <span>{t.status === "error" ? "✕" : "✓"}</span>
+                                  <span className="max-w-[260px] truncate">{t.name}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           <RichText text={msg.contentText} />
                           {mentionedMedia.length > 0 && (
                             <div className="flex flex-wrap gap-2.5 pt-1">

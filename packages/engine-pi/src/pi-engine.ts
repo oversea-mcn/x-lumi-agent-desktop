@@ -12,6 +12,7 @@ import {
   PROPOSE_COMMENT_REPLY_TOOL_NAME,
   PROPOSE_PUBLISH_TOOL_NAME,
 } from "./lumi-tools.ts";
+import { loadPiMcpTools } from "./mcp-bridge.ts";
 import { buildPiModel, createMultiWireStreamFn } from "./model-router.ts";
 
 export interface PiEngineOptions {
@@ -33,12 +34,16 @@ export class PiLumiEngine implements LumiAgentEngine {
 
   async runTurn(request: EngineRunRequest): Promise<EngineRunResult> {
     const model = buildPiModel(request.model);
-    const tools = createLumiLocalTools({
+    const localTools = createLumiLocalTools({
       workspaceDir: request.workspaceDir,
       extraMountDirs: request.extraMountDirs,
       knowledge: request.knowledge,
       tasks: request.tasks,
     });
+    // 同步挂载非重复的 MCP 工具（云端社媒/找对标/生图/广告/自定义 MCP，跳过已由本地原生工具覆盖的 lumi）
+    const extraMcpServers = request.mcpServers?.filter((s) => s.name !== "lumi");
+    const mcpTools = await loadPiMcpTools(extraMcpServers, new Set(localTools.map((t) => t.name)));
+    const tools = [...localTools, ...mcpTools];
 
     const historyMessages: AgentMessage[] = request.history.map((m) =>
       m.role === "user"
