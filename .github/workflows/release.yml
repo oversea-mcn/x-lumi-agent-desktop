@@ -95,7 +95,7 @@ jobs:
   build:
     name: Build (${{ matrix.label }})
     needs: verify
-    runs-on: ${{ matrix.key == 'macos' && (vars.MACOS_RUNNER || 'macos-15') || matrix.os }}
+    runs-on: ${{ matrix.key == 'macos' && (startsWith(vars.MACOS_RUNNER, '[') && fromJSON(vars.MACOS_RUNNER) || vars.MACOS_RUNNER || 'macos-15') || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
