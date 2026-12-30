@@ -1,8 +1,59 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseAcpSessionUpdate } from "./acp-engine.ts";
 import { AcpJsonRpcPeer } from "./acp-peer.ts";
-import { decodeWslExeOutput, windowsPathToWsl } from "./detect.ts";
+import { decodeWslExeOutput, detectInstalledCliEngines, windowsPathToWsl } from "./detect.ts";
+
+it.skipIf(process.platform !== "darwin")(
+  "skips a broken Codex launcher and finds a working CLI on PATH or in ChatGPT.app",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "lumi-codex-detect-"));
+    const broken = join(home, ".nvm", "versions", "node", "v22.22.2", "bin");
+    const healthy = join(home, "bin");
+    const bundled = join(
+      home,
+      "Applications",
+      "ChatGPT.app",
+      "Contents",
+      "Resources",
+      "codex-cli",
+      "CodexCLI.app",
+      "Contents",
+      "MacOS",
+    );
+    const versionScript =
+      "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf 'codex-cli 0.180.0\\n'\n";
+    try {
+      for (const dir of [broken, healthy, bundled]) mkdirSync(dir, { recursive: true });
+      writeFileSync(join(broken, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      writeFileSync(join(healthy, "codex"), versionScript, { mode: 0o755 });
+      writeFileSync(join(bundled, "codex"), versionScript, { mode: 0o755 });
+      vi.stubEnv("HOME", home);
+      vi.stubEnv("PATH", [broken, healthy, "/usr/bin", "/bin"].join(delimiter));
+
+      const detectCodex = async () =>
+        (await detectInstalledCliEngines({ refresh: true })).find(
+          (engine) => engine.kind === "acp-codex",
+        );
+      expect(await detectCodex()).toMatchObject({
+        available: true,
+        resolvedPath: join(healthy, "codex"),
+      });
+
+      rmSync(join(healthy, "codex"));
+      expect(await detectCodex()).toMatchObject({
+        available: true,
+        resolvedPath: join(bundled, "codex"),
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { force: true, recursive: true });
+    }
+  },
+);
 
 describe("AcpJsonRpcPeer (Orca-style ACP stdio JSON-RPC)", () => {
   it("handles bidirectional initialize, notifications, and permission requests", async () => {

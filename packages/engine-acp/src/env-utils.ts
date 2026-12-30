@@ -2,29 +2,8 @@ import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { buildEnrichedCliPath } from "./detect.ts";
 
-/**
- * 构造干净的外部 CLI / SDK 子进程环境变量（参考 Orca `buildClaudeChildProcessEnv` / `scrubAgyHostEnvironment`）：
- * - 清理平台敏感密钥与嵌套会话环境变量（避免 `CLAUDECODE` 阻止子进程启动）；
- * - 补全 macOS/Linux 登录 Shell 与 Homebrew/nvm/Volta PATH；
- * - 禁止 `agy` 后台自动更新抢焦点/中途替换二进制。
- */
-export function buildCleanCliEnv(binaryPath?: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (
-      /^(LUMI_.*(KEY|TOKEN|SECRET|COOKIE)|OPENROUTER_API_KEY|LUMIPATH_API_TOKEN|CLAUDECODE|CLAUDE_CODE_ENTRYPOINT)$/i.test(
-        key,
-      )
-    ) {
-      delete env[key];
-    }
-  }
-  env.PATH = buildEnrichedCliPath(env.PATH, binaryPath);
-  env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-  return env;
-}
+export { buildCleanCliEnv } from "./detect.ts";
 
 /**
  * 确保传给子进程 `cwd` 的工作区目录真实存在且可访问。

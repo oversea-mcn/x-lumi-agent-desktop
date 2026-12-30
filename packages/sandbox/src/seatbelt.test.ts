@@ -33,7 +33,7 @@ describe("cross-platform sandbox", () => {
       '(deny file-read* file-write* (subpath "/Users/alice/Library/Keychains"))',
     );
     expect(profile).toContain("(deny network-outbound)");
-    expect(profile).toContain('(allow network-outbound (remote ip "127.0.0.1:*"))');
+    expect(profile).toContain('(allow network-outbound (remote ip "localhost:*"))');
   });
 
   it("validates workspace path boundaries on both POSIX and Windows (case-insensitive drives)", () => {

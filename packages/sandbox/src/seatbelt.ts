@@ -82,7 +82,6 @@ export function buildSeatbeltProfile(options: SandboxPolicyOptions): string {
       ";; 默认只允许访问本机回环（本地 Daemon / Ollama），禁止子进程直接外连公网",
       "(deny network-outbound)",
       '(allow network-outbound (remote ip "localhost:*"))',
-      '(allow network-outbound (remote ip "127.0.0.1:*"))',
       "(allow network-outbound (remote unix-socket))",
     );
   }

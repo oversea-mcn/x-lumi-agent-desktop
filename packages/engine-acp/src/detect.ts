@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { DetectedCliEngine, WslEnvironmentInfo } from "@lumi-desktop/engine-core";
 
@@ -136,6 +136,28 @@ export function buildEnrichedCliPath(
   return parts.join(sep);
 }
 
+/**
+ * 构造干净的外部 CLI / SDK 子进程环境变量（参考 Orca `buildClaudeChildProcessEnv` / `scrubAgyHostEnvironment`）：
+ * - 清理平台敏感密钥与嵌套会话环境变量（避免 `CLAUDECODE` 阻止子进程启动）；
+ * - 补全 macOS/Linux 登录 Shell 与 Homebrew/nvm/Volta PATH；
+ * - 禁止 `agy` 后台自动更新抢焦点/中途替换二进制。
+ */
+export function buildCleanCliEnv(binaryPath?: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (
+      /^(LUMI_.*(KEY|TOKEN|SECRET|COOKIE)|OPENROUTER_API_KEY|LUMIPATH_API_TOKEN|CLAUDECODE|CLAUDE_CODE_ENTRYPOINT)$/i.test(
+        key,
+      )
+    ) {
+      delete env[key];
+    }
+  }
+  env.PATH = buildEnrichedCliPath(env.PATH, binaryPath);
+  env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+  return env;
+}
+
 /** 将 Windows 路径（盘符或 \\wsl.localhost\...）转为 WSL Linux 路径。 */
 export function windowsPathToWsl(winPath: string): string {
   const trimmed = winPath.trim();
@@ -242,14 +264,45 @@ async function resolveLocalBinary(binary: string, extraDirs: string[]): Promise<
   for (const dir of (process.env.PATH ?? "").split(sep)) addDir(dir);
   for (const dir of extraDirs) addDir(dir);
 
+  const probeMacCodex = process.platform === "darwin" && binary === "codex";
+  if (probeMacCodex) {
+    for (const root of [join(homedir(), "Applications"), "/Applications"]) {
+      addDir(join(root, "Codex.app", "Contents", "Resources"));
+      addDir(
+        join(
+          root,
+          "ChatGPT.app",
+          "Contents",
+          "Resources",
+          "codex-cli",
+          "CodexCLI.app",
+          "Contents",
+          "MacOS",
+        ),
+      );
+    }
+  }
+
   for (const dir of searchDirs) {
     for (const ext of exts) {
       const candidate = join(dir, `${binary}${ext}`);
-      if (existsSync(candidate)) {
-        return candidate;
+      if (!existsSync(candidate)) continue;
+      if (!probeMacCodex) return candidate;
+      if (!isAbsolute(candidate)) continue;
+      try {
+        // A launcher can exist even if its platform executable is missing.
+        const { stdout } = await execFileAsync(candidate, ["--version"], {
+          env: buildCleanCliEnv(candidate),
+          timeout: 3000,
+        });
+        if (/^codex(?:-cli)?\s+\d+\./m.test(stdout)) return candidate;
+      } catch {
+        // Keep looking for a working installation.
       }
     }
   }
+
+  if (probeMacCodex) return null;
 
   // 2. 回退到系统 where / which（注入补全后的 PATH）
   try {
