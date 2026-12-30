@@ -333,10 +333,12 @@ export function App() {
               <details className="group">
                 <summary className="inline-flex cursor-pointer list-none items-center gap-1 transition-colors hover:text-foreground">
                   <ChevronDown className="size-3.5 transition-transform group-open:rotate-180" />
-                  <span>macOS 首次打开提示？</span>
+                  <span>macOS 首次打开提示无法验证？</span>
                 </summary>
                 <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-[11.5px]">
-                  <span>右键应用选「打开」，或执行：</span>
+                  <span>
+                    打开「系统设置 → 隐私与安全性」底部点「仍要打开」，或拖入应用程序后执行：
+                  </span>
                   <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
                     {MAC_XATTR_CMD}
                   </code>
