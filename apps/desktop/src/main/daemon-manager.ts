@@ -429,8 +429,8 @@ export class DaemonHostManager {
     let cwd: string;
     const extraEnv: NodeJS.ProcessEnv = {};
 
-    if (app.isPackaged && packaged) {
-      // 生产安装包：直接用 Electron 内置 Node 22+ (ELECTRON_RUN_AS_NODE=1) 启动单文件 Daemon，零外部 Node 依赖
+    if (packaged) {
+      // 优先用 Electron 内置 Node 22+ (ELECTRON_RUN_AS_NODE=1) 启动单文件 Daemon（零外部 Node/node_modules 依赖，开发与生产一致）
       command = process.execPath;
       args = [packaged.bundlePath];
       cwd = dirname(packaged.bundlePath);
@@ -441,13 +441,6 @@ export class DaemonHostManager {
       command = this.resolveLocalNode22();
       args = [tsxCli, daemonEntry];
       cwd = join(this.repoRootDir, "apps", "daemon");
-    } else if (packaged) {
-      command = process.execPath;
-      args = [packaged.bundlePath];
-      cwd = dirname(packaged.bundlePath);
-      extraEnv.ELECTRON_RUN_AS_NODE = "1";
-      if (packaged.skillsDir) extraEnv.LUMI_SKILLS_DIR = packaged.skillsDir;
-      if (packaged.binDir) extraEnv.LUMI_BIN_DIR = packaged.binDir;
     } else {
       return false;
     }
